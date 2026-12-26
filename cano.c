@@ -1,0 +1,1783 @@
+// cano: a small console editor with the usual keys (^S ^C ^V ^Z ^F, mouse).
+// One file, nothing but libc. build: make && make install   (see README.md)
+//
+// Text: one gap buffer holding the file's bytes. The line index is a gap array
+// that shares the text gap's position: starts in front of the gap are stored as
+// offsets from the beginning, starts behind it as distances from the end. Typing
+// therefore changes neither half, and only moving the gap costs anything.
+//
+// Screen: each row is built in memory and sent only if its hash changed.
+//
+// Clipboard: OSC 52 in both directions, so the terminal does the work. No helper
+// process, and it also works under sudo and over ssh.
+//
+// Highlighting: a line scanner driven by the table langs[]. One state byte per
+// line carries open comments and strings over; hv is the last line whose state
+// is known, an edit just lowers it.
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <locale.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>                  // snprintf only, no FILE buffer
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/xattr.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+#include <wchar.h>
+
+#define TABW 4
+#define HLMAX (1u << 20)            // longer lines stay uncoloured
+#define HLFILE (64u << 20)          // larger files stay uncoloured
+#define MAXLEN 0xfff00000u          // offsets are 32 bit
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef struct { char *p; size_t n, cap; } str;
+
+static void rescue(void);
+
+static void *grow(void *p, size_t n) {
+    p = realloc(p, n);
+    if (!p) { rescue(); _exit(1); }
+    return p;
+}
+
+static void sadd(str *s, const void *p, size_t n) {
+    if (!n) return;
+    if (s->n + n > s->cap) { s->cap = (s->n + n) * 3 / 2 + 64; s->p = grow(s->p, s->cap); }
+    memcpy(s->p + s->n, p, n);
+    s->n += n;
+}
+
+static void sputs(str *s, const char *z) { sadd(s, z, strlen(z)); }
+
+static int wall(int fd, const char *p, size_t n) {
+    while (n) {
+        ssize_t w = write(fd, p, n);
+        if (w < 0 && errno == EAGAIN) { poll(&(struct pollfd){ fd, POLLOUT, 0 }, 1, -1); continue; }
+        if (w < 0 && errno != EINTR) return -1;
+        if (w > 0) { p += w; n -= (size_t)w; }
+    }
+    return 0;
+}
+
+// ---- text and line index ---------------------------------------------------
+
+static char *buf;                   // text = [0,gs) + [ge,bcap)
+static u32 bcap, gs, ge;
+static u32 *lo;                     // line starts, see top
+static u8 *ls;                      // highlighter state at each line start
+static u32 lcap, lgs, lge, hv;
+static u32 d0, d1 = UINT32_MAX;     // lines changed since the last draw
+
+static u32 len(void) { return bcap - (ge - gs); }
+static u32 nlines(void) { return lcap - (lge - lgs); }
+static char at(u32 p) { return buf[p < gs ? p : p + (ge - gs)]; }
+static u32 lstart(u32 l) { return l < lgs ? lo[l] : len() - lo[l + (lge - lgs)]; }
+static u32 lend(u32 l) { return l + 1 < nlines() ? lstart(l + 1) - 1 : len(); }
+static u8 *lst(u32 l) { return &ls[l < lgs ? l : l + (lge - lgs)]; }
+
+static u32 lineof(u32 p) {
+    u32 a = 0, b = nlines();
+    while (b - a > 1) {
+        u32 m = a + (b - a) / 2;
+        if (lstart(m) <= p) a = m; else b = m;
+    }
+    return a;
+}
+
+static void gap_to(u32 p) {
+    u32 n = len();
+    if (p < gs) {
+        memmove(buf + ge - (gs - p), buf + p, gs - p);
+        ge -= gs - p;
+        gs = p;
+        while (lo[lgs - 1] > p) { lgs--; lge--; lo[lge] = n - lo[lgs]; ls[lge] = ls[lgs]; }
+    } else if (p > gs) {
+        memmove(buf + gs, buf + ge, p - gs);
+        ge += p - gs;
+        gs = p;
+        while (lge < lcap && n - lo[lge] <= p) { lo[lgs] = n - lo[lge]; ls[lgs] = ls[lge]; lgs++; lge++; }
+    }
+}
+
+static void room(u32 n) {
+    if (ge - gs >= n) return;
+    u32 add = n + bcap / 8 + 65536;
+    if (add < n || add > UINT32_MAX - bcap) add = UINT32_MAX - bcap;
+    buf = grow(buf, (size_t)bcap + add);
+    memmove(buf + ge + add, buf + ge, bcap - ge);
+    ge += add;
+    bcap += add;
+}
+
+static void lroom(void) {
+    if (lge > lgs) return;
+    u32 add = lcap / 8 + 1024;
+    lo = grow(lo, ((size_t)lcap + add) * sizeof *lo);
+    ls = grow(ls, (size_t)lcap + add);
+    memmove(lo + lge + add, lo + lge, (size_t)(lcap - lge) * sizeof *lo);
+    memmove(ls + lge + add, ls + lge, lcap - lge);
+    lge += add;
+    lcap += add;
+}
+
+static void touch(int count) {      // line at the gap; count: number of lines changes
+    u32 l = lgs - 1;
+    if (hv > l) hv = l;
+    if (d0 > l) d0 = l;
+    if (count) d1 = UINT32_MAX; else if (d1 < l) d1 = l;
+}
+
+static void ins(u32 p, const char *s, u32 n) {
+    gap_to(p);
+    room(n);
+    touch(memchr(s, '\n', n) != NULL);
+    memcpy(buf + gs, s, n);
+    for (const char *q = s; (q = memchr(q, '\n', (size_t)(s + n - q))); ) {
+        q++;
+        lroom();
+        lo[lgs++] = gs + (u32)(q - s);
+    }
+    gs += n;
+}
+
+static void del(u32 p, u32 n) {
+    gap_to(p);
+    u32 tot = len(), e = lge;
+    while (e < lcap && tot - lo[e] <= p + n) e++;
+    touch(e != lge);
+    lge = e;
+    ge += n;
+}
+
+// Contiguous view of [a,b); only a range across the gap is copied. Valid until
+// the next span() or edit.
+static const char *span(u32 a, u32 b) {
+    static str t;
+    if (b <= gs) return buf + a;
+    if (a >= gs) return buf + a + (ge - gs);
+    t.n = 0;
+    sadd(&t, buf + a, gs - a);
+    sadd(&t, buf + ge, b - gs);
+    return t.p;
+}
+
+// ---- undo ------------------------------------------------------------------
+
+struct op { size_t data; u32 pos, n, group, cb; int isins; };   // cb: cursor before
+static struct op *ops;
+static size_t nops, opcap, uidx, saved;     // saved: uidx of the state on disk
+static str udata;
+static u32 group;
+
+static u32 cur, anchor;             // selection = between the two while sel
+static int sel;
+static long want = -1;              // column that up/down aim for
+
+enum { OTHER, TYPE, BACK, FWD };
+static int lastkind;
+static u32 lastpos;
+
+static int modified(void) { return uidx != saved; }
+
+static void push(int isins, u32 p, const char *s, u32 n) {
+    struct op *o = nops ? &ops[nops - 1] : NULL;
+    if (isins && o && o->isins && o->group == group && o->pos + o->n == p) {
+        o->n += n;
+    } else {
+        if (nops == opcap) { opcap = opcap * 2 + 64; ops = grow(ops, opcap * sizeof *ops); }
+        ops[nops++] = (struct op){ udata.n, p, n, group, cur, isins };
+    }
+    sadd(&udata, s, n);
+    uidx = nops;
+}
+
+static void change(u32 p, u32 dn, const char *s, u32 n) {
+    if (uidx < nops) {
+        if (saved > uidx) saved = SIZE_MAX;
+        udata.n = ops[uidx].data;
+        nops = uidx;
+    }
+    if (dn) { push(0, p, span(p, p + dn), dn); del(p, dn); }
+    if (n) { push(1, p, s, n); ins(p, s, n); }
+}
+
+// Runs of typing or deleting share a group and are undone together.
+static void step(int kind) {
+    if (kind == OTHER || kind != lastkind || cur != lastpos) group++;
+    lastkind = kind;
+}
+
+static void replace(u32 a, u32 b, const char *s, u32 n, int kind) {
+    step(kind);
+    change(a, b - a, s, n);
+    lastpos = cur = a + n;
+    sel = 0;
+    want = -1;
+}
+
+static int undo(void) {
+    if (!uidx) return 0;
+    u32 g = ops[uidx - 1].group;
+    while (uidx && ops[uidx - 1].group == g) {
+        struct op *o = &ops[--uidx];
+        if (o->isins) del(o->pos, o->n); else ins(o->pos, udata.p + o->data, o->n);
+        cur = o->cb;
+    }
+    lastkind = sel = 0;
+    want = -1;
+    return 1;
+}
+
+static int redo(void) {
+    if (uidx == nops) return 0;
+    u32 g = ops[uidx].group;
+    while (uidx < nops && ops[uidx].group == g) {
+        struct op *o = &ops[uidx++];
+        if (o->isins) ins(o->pos, udata.p + o->data, o->n); else del(o->pos, o->n);
+        cur = o->pos + (o->isins ? o->n : 0);
+    }
+    lastkind = sel = 0;
+    want = -1;
+    return 1;
+}
+
+// ---- characters ------------------------------------------------------------
+
+#define BADCP UINT32_MAX
+
+static u32 decode(const char *z, u32 n, u32 *l) {
+    const u8 *s = (const u8 *)z;
+    *l = 1;
+    if (s[0] < 0x80) return s[0];
+    u32 k = s[0] >= 0xf0 ? 4 : s[0] >= 0xe0 ? 3 : 2, c = s[0] & (0x7fu >> k);
+    if (s[0] < 0xc2 || s[0] > 0xf4 || n < k) return BADCP;
+    for (u32 i = 1; i < k; i++) {
+        if ((s[i] & 0xc0) != 0x80) return BADCP;
+        c = c << 6 | (s[i] & 0x3f);
+    }
+    if ((k == 3 && c < 0x800) || (k == 4 && (c < 0x10000 || c > 0x10ffff)) || (c >= 0xd800 && c < 0xe000)) return BADCP;
+    *l = k;
+    return c;
+}
+
+static int cwidth(u32 c) {
+    if (c < 0x300) return (c >= 0x20 && c < 0x7f) || c >= 0xa0 ? 1 : -1;
+    return wcwidth((wchar_t)c);
+}
+
+// Length of the screen character at s: base plus combining marks, joined emoji,
+// flags. odd: must not reach the terminal as is (control byte, broken UTF-8).
+static inline u32 clus(const char *s, u32 n, int *w, int *odd) {
+    u8 c = (u8)s[0];
+    *w = 1;
+    *odd = 0;
+    if (c >= 0x20 && c < 0x7f && (n < 2 || (u8)s[1] < 0x80)) return 1;
+    u32 l, cp = decode(s, n, &l), prev = cp;
+    int cw = cp == BADCP ? -1 : cwidth(cp);
+    if (cw <= 0) { *odd = 1; *w = c < 0x20 || c == 0x7f ? 2 : 1; return l; }
+    while (l < n && (u8)s[l] >= 0x80) {
+        u32 l2, c2 = decode(s + l, n - l, &l2);
+        int w2 = c2 == BADCP ? -1 : cwidth(c2);
+        if (w2 < 0) break;
+        if (c2 == 0xfe0f) cw = 2;
+        else if (w2 == 0 || (c2 >= 0x1f3fb && c2 <= 0x1f3ff)) ;
+        else if (prev == 0x200d && c2 >= 0x2190) cw = 2;
+        else if (prev == cp && cp >= 0x1f1e6 && cp <= 0x1f1ff && c2 >= 0x1f1e6 && c2 <= 0x1f1ff) cw = 2;
+        else break;
+        l += l2;
+        prev = c2;
+    }
+    *w = cw;
+    return l;
+}
+
+static inline u32 adv(const char *s, u32 n, u32 i, u32 *col) {
+    int w, odd;
+    if (s[i] == '\t') { *col += TABW - *col % TABW; return i + 1; }
+    i += clus(s + i, n - i, &w, &odd);
+    *col += (u32)w;
+    return i;
+}
+
+static u32 colat(u32 l, u32 p) {
+    u32 a = lstart(l), n = lend(l) - a, col = 0;
+    const char *s = span(a, a + n);
+    for (u32 i = 0; i < p - a; ) i = adv(s, n, i, &col);
+    return col;
+}
+
+static u32 offat(u32 l, u32 col) {
+    u32 a = lstart(l), n = lend(l) - a, c = 0, i = 0;
+    const char *s = span(a, a + n);
+    while (i < n) {
+        u32 c2 = c, j = adv(s, n, i, &c2);
+        if (c2 > col) break;
+        i = j;
+        c = c2;
+    }
+    return a + i;
+}
+
+static u32 nextc(u32 p) {
+    u32 e = lend(lineof(p)), c = 0;
+    if (p >= e) return p < len() ? p + 1 : p;
+    return p + adv(span(p, e), e - p, 0, &c);
+}
+
+static u32 prevc(u32 p) {
+    u32 a = lstart(lineof(p)), q = p, c = 0;
+    if (p == a) return p ? p - 1 : 0;
+    do q--; while (q > a && p - q < 128 && (u8)at(q) >= 0x80);
+    const char *s = span(q, p);
+    for (u32 i = 0, j; ; i = j) if ((j = adv(s, p - q, i, &c)) >= p - q) return q + i;
+}
+
+static int isw(char ch) {
+    u8 c = (u8)ch;
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80;
+}
+
+static int issp(char c) { return c == ' ' || c == '\t' || c == '\n'; }
+
+static u32 wordr(u32 p) {
+    u32 n = len();
+    if (p < n && isw(at(p))) while (p < n && isw(at(p))) p++;
+    else while (p < n && !isw(at(p)) && !issp(at(p))) p++;
+    while (p < n && issp(at(p))) p++;
+    return p;
+}
+
+static u32 wordl(u32 p) {
+    while (p && issp(at(p - 1))) p--;
+    if (p && isw(at(p - 1))) while (p && isw(at(p - 1))) p--;
+    else while (p && !isw(at(p - 1)) && !issp(at(p - 1))) p--;
+    return p;
+}
+
+// ---- highlighting ----------------------------------------------------------
+
+enum { DEF, COM, STR, NUM, KEY, TYP, FUN, TAG };
+static const char *const sgr[] = { "39", "38;5;245", "32", "33", "35", "36", "34", "34" };
+
+enum {
+    MLDQ = 1, MLBT = 2,             // "..." / backticks may span lines
+    TRIPLE = 4,                     // Python quotes
+    RUSTQ = 8,                      // 'a is a lifetime, r#""# a raw string
+    LAX = 16,                       // a quote counts only if it closes and follows no letter
+    VAR = 32,                       // $var
+    PRE = 64,                       // #include
+    HASHWS = 128,                   // a comment needs whitespace in front
+    COLKEY = 256, EQKEY = 512,      // key: / key =
+    SECT = 1024, FIRSTW = 2048,     // [section] / first word of the line
+    CALLS = 4096, NOCASE = 8192, DASH = 16384, RAWBT = 32768,
+    MD = 1 << 16, XML = 1 << 17, DIFF = 1 << 18, USETAB = 1 << 19,
+};
+
+struct lang { const char *names, *lc, *bo, *bc, *q; u32 fl; const char *kw, *ty; };
+
+static const struct lang langs[] = {
+    { " .c .h .cc .cpp .cxx .hpp .hh .ino .glsl ", "//", "/*", "*/", "\"'", PRE | CALLS,
+      " alignas auto break case catch class const constexpr continue default delete do else enum explicit extern false for friend goto if inline namespace new noexcept nullptr operator override private protected public register restrict return sizeof static static_assert struct switch template this throw true try typedef typename union using virtual volatile while NULL ",
+      " bool char double float int int8_t int16_t int32_t int64_t long off_t short signed size_t ssize_t uint8_t uint16_t uint32_t uint64_t unsigned void wchar_t string vector " },
+    { " .rs ", "//", "/*", "*/", "\"'", MLDQ | RUSTQ | CALLS,
+      " as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self static struct super trait true type unsafe use where while ",
+      " Self bool char f32 f64 i8 i16 i32 i64 i128 isize str u8 u16 u32 u64 u128 usize Box Err None Ok Option Result Some String Vec " },
+    { " .py .pyi SConstruct ", "#", NULL, NULL, "\"'", TRIPLE | CALLS,
+      " False None True and as assert async await break case class continue def del elif else except finally for from global if import in is lambda match nonlocal not or pass raise return try while with yield ",
+      " bool bytes dict float int list object self set str tuple " },
+    { " .js .mjs .cjs .jsx .ts .tsx .mts ", "//", "/*", "*/", "\"'`", MLBT | CALLS,
+      " abstract as async await break case catch class const continue default delete do else enum export extends false finally for from function get if implements import in instanceof interface let new null of private protected public readonly return set static super switch this throw true try type typeof undefined var void while yield ",
+      " Array Boolean Date Error JSON Map Math Number Object Promise RegExp Set String any boolean never number string unknown " },
+    { " .json .jsonc .webmanifest .map ", "//", "/*", "*/", "\"", COLKEY, " true false null ", NULL },
+    { " .java .kt .kts .cs .swift .gradle .dart .scala ", "//", "/*", "*/", "\"'", CALLS,
+      " abstract as assert break by case catch class companion const constructor continue data default do else enum extends false final finally for foreach fun func get guard if implements import in init instanceof interface internal is lateinit let native new null object open operator out override package private protected public readonly record return sealed set static struct super suspend switch synchronized this throw throws transient true try typealias using val var volatile when where while yield ",
+      " Any Array Boolean Byte Char Double Float Int Integer List Long Map Object Set Short String Unit bool boolean byte char double float int long short string void " },
+    { " .go ", "//", "/*", "*/", "\"'`", MLBT | RAWBT | CALLS | USETAB,
+      " break case chan const continue default defer else fallthrough false for func go goto if import interface iota map nil package range return select struct switch true type var ",
+      " any bool byte error float32 float64 int int8 int16 int32 int64 rune string uint uint8 uint16 uint32 uint64 uintptr " },
+    { " .sh .bash .zsh .ash .env .bashrc .bash_profile .bash_logout .profile .zshrc .blerc .install .ebuild PKGBUILD bashrc bash_profile blerc profile ",
+      "#", NULL, NULL, "\"'", VAR | HASHWS,
+      " alias break case continue declare do done elif else esac eval exec exit export fi for function if in local readonly return select set shift shopt source then trap unalias unset until while ", NULL },
+    { " .lua ", "--", "--[[", "]]", "\"'", CALLS,
+      " and break do else elseif end false for function goto if in local nil not or repeat return then true until while ", NULL },
+    { " .sql ", "--", "/*", "*/", "'\"", NOCASE | CALLS,
+      " add all alter and as asc between by case check column commit constraint create cross database default delete desc distinct drop else end exists foreign from full group having if in index inner insert into is join key left like limit not null offset on or order outer primary references replace returning right rollback select set table then transaction trigger union unique update using values view when where with ",
+      " bigint blob boolean char date decimal int integer json numeric real serial text timestamp varchar " },
+    { " .html .htm .xml .svg .xhtml .vue .svelte .plist .ui ", NULL, "<!--", "-->", "\"'", XML, NULL, NULL },
+    { " .css .scss .less ", NULL, "/*", "*/", "\"'", DASH, " important ", NULL },
+    { " .yml .yaml ", "#", NULL, NULL, "\"'", LAX | HASHWS | COLKEY, " true false null yes no on off ", NULL },
+    { " .toml .ini .service .timer .socket .mount .target .path .network .netdev .desktop .properties .editorconfig .gitconfig ",
+      "#", NULL, NULL, "\"'", LAX | HASHWS | EQKEY | SECT, " true false yes no ", NULL },
+    { " .md .markdown ", NULL, NULL, NULL, "", MD, NULL, NULL },
+    { " .diff .patch ", NULL, NULL, NULL, "", DIFF, NULL, NULL },
+    { " Makefile makefile GNUmakefile .mk ", "#", NULL, NULL, "\"'", LAX | VAR | HASHWS | COLKEY | EQKEY | USETAB,
+      " define else endef endif export ifdef ifeq ifndef ifneq include ", NULL },
+    { " COMMIT_EDITMSG MERGE_MSG TAG_EDITMSG ", "#", NULL, NULL, "", HASHWS, NULL, NULL },
+    { " .conf .cfg .rules .nanorc .inputrc .gitignore .gitattributes .caddy .nft Caddyfile Dockerfile Containerfile config nanorc fstab hosts ",
+      "#", NULL, NULL, "\"'", LAX | VAR | HASHWS | EQKEY | SECT | FIRSTW, " true false yes no on off ", NULL },
+};
+#define NLANG (sizeof langs / sizeof *langs)
+
+static const struct lang *lang;
+static u8 plain[256];               // bytes that cannot change the state
+static int multi;                   // the language has constructs across lines
+
+static const struct lang *byname(const char *name) {
+    char k[64];
+    snprintf(k, sizeof k, " %s ", name);
+    for (size_t i = 0; i < NLANG; i++) if (strstr(langs[i].names, k)) return &langs[i];
+    return NULL;
+}
+
+static void pick_lang(const char *path) {
+    const char *base = strrchr(path, '/'), *ext;
+    base = base ? base + 1 : path;
+    lang = byname(base);
+    if (!lang && (ext = strrchr(base, '.'))) lang = byname(ext);
+    if (!lang && len() > 2 && at(0) == '#' && at(1) == '!') {
+        char l[128];
+        u32 n = lend(0) < sizeof l - 1 ? lend(0) : sizeof l - 1;
+        memcpy(l, span(0, n), n);
+        l[n] = 0;
+        lang = byname(strstr(l, "python") ? ".py" : strstr(l, "node") || strstr(l, "bun") || strstr(l, "deno") ? ".js"
+                      : strstr(l, "lua") ? ".lua" : strstr(l, "sh") ? ".sh" : "");
+    }
+    if (!lang && !strncmp(path, "/etc/", 5)) lang = byname(".conf");
+    if (len() > HLFILE) lang = NULL;
+    hv = d0 = 0;
+    d1 = UINT32_MAX;
+    if (!lang) return;
+    memset(plain, 1, sizeof plain);
+    for (const char *q = lang->q; *q; q++) plain[(u8)*q] = 0;
+    if (lang->lc) plain[(u8)*lang->lc] = 0;
+    if (lang->bo) plain[(u8)*lang->bo] = 0;
+    if (lang->fl & RUSTQ) plain['r'] = plain['b'] = 0;
+    multi = lang->bo || lang->fl & (MLDQ | MLBT | TRIPLE | RUSTQ | MD | XML);
+}
+
+static int inlist(const char *list, const char *w, u32 n) {
+    char k[24];
+    if (!list || n > 20) return 0;
+    k[0] = k[n + 1] = ' ';
+    for (u32 i = 0; i < n; i++) k[i + 1] = lang->fl & NOCASE && w[i] >= 'A' && w[i] <= 'Z' ? (char)(w[i] | 32) : w[i];
+    return memmem(list, strlen(list), k, n + 2) != NULL;
+}
+
+static int has(const char *s, u32 n, u32 i, const char *t) {
+    size_t k = t ? strlen(t) : 0;
+    return k && n - i >= k && !memcmp(s + i, t, k);
+}
+
+static u8 *hc;                      // colour per byte, NULL: only the state counts
+static void paint(u32 a, u32 b, int col) { if (hc) memset(hc + a, col, b - a); }
+
+// States: 0 none, 1 comment, 2/3 triple " ', 4/5/6 " ' backtick, 8+n raw string
+// with n hashes. Returns one past the closing quote, n + 1 if it stays open.
+static u32 strend(const char *s, u32 n, u32 i, int st) {
+    char q = st == 2 || st == 4 || st >= 8 ? '"' : st == 6 ? '`' : '\'';
+    int esc = st < 8 && !(st == 5 && lang->fl & VAR) && !(st == 6 && lang->fl & RAWBT);
+    for (; i < n; i++) {
+        if (s[i] == '\\' && esc) { i++; continue; }
+        if (s[i] != q) continue;
+        if (st < 4) {
+            if (n - i > 2 && s[i + 1] == q && s[i + 2] == q) return i + 3;
+            continue;
+        }
+        u32 h = st < 8 ? 0 : (u32)st - 8, k = 0;
+        while (k < h && i + 1 + k < n && s[i + 1 + k] == '#') k++;
+        if (k == h) return i + 1 + h;
+    }
+    return n + 1;
+}
+
+static u32 varend(const char *s, u32 n, u32 i) {
+    u32 j = i + 1;
+    if (j < n && s[j] == '{') { while (j < n && s[j] != '}') j++; return j < n ? j + 1 : n; }
+    if (j < n && isw(s[j])) { while (j < n && isw(s[j])) j++; return j; }
+    return j < n && memchr("@#?*!$<^-", s[j], 9) ? j + 1 : j;
+}
+
+// End of the key in front of : or =, 0 if the line has none.
+static u32 keyend(const char *s, u32 n, u32 b) {
+    for (u32 j = b; j < n; j++) {
+        if (s[j] == '=' && lang->fl & EQKEY) {
+            while (j > b && memchr(" \t+?:", s[j - 1], 5)) j--;
+            return j;
+        }
+        if (s[j] == ':' && lang->fl & COLKEY && (j + 1 == n || s[j + 1] == ' ')) return j;
+        if (!isw(s[j]) && !memchr(" \t-./$()%@*~+?:[]", s[j], 17)) return 0;
+    }
+    return 0;
+}
+
+static int hl_md(const char *s, u32 n, int st) {
+    u32 b = 0;
+    while (b < n && s[b] == ' ') b++;
+    if (has(s, n, b, "```") || has(s, n, b, "~~~")) { paint(0, n, STR); return !st; }
+    if (st) { paint(0, n, STR); return 1; }
+    if (!hc || b == n) return 0;
+    if (s[b] == '#') { paint(0, n, KEY); return 0; }
+    if (s[b] == '>') { paint(0, n, COM); return 0; }
+    if (n - b > 1 && s[b + 1] == ' ' && memchr("-*+", s[b], 3)) paint(b, b + 1, NUM), b++;
+    for (u32 i = b; i < n; i++) {
+        const char *e;
+        if (s[i] == '`' && (e = memchr(s + i + 1, '`', n - i - 1))) {
+            paint(i, (u32)(e - s) + 1, STR);
+            i = (u32)(e - s);
+        } else if (has(s, n, i, "**") && (e = memmem(s + i + 2, n - i - 2, "**", 2))) {
+            paint(i, (u32)(e - s) + 2, TYP);
+            i = (u32)(e - s) + 1;
+        } else if (s[i] == '[' && (e = memmem(s + i, n - i, "](", 2))) {
+            u32 m = (u32)(e - s) + 1;
+            if (!(e = memchr(e, ')', n - m + 1))) continue;
+            paint(i, m, FUN);
+            paint(m, (u32)(e - s) + 1, COM);
+            i = (u32)(e - s);
+        }
+    }
+    return 0;
+}
+
+static int hl_xml(const char *s, u32 n, int st) {   // 2: inside a tag
+    for (u32 i = 0; i < n; ) {
+        u32 j = i;
+        const char *e;
+        if (st == 1 || (st == 0 && has(s, n, i, "<!--"))) {
+            e = memmem(s + i, n - i, "-->", 3);
+            j = e ? (u32)(e - s) + 3 : n;
+            paint(i, j, COM);
+            if (!e) return 1;
+            st = 0;
+        } else if (st == 0) {
+            if (!(e = memchr(s + i, '<', n - i))) return 0;
+            i = (u32)(e - s);
+            j = i + 1;
+            if (has(s, n, i, "<!--")) continue;
+            if (j < n && (isw(s[j]) || memchr("/!?", s[j], 3))) {
+                j++;
+                while (j < n && (isw(s[j]) || s[j] == '-' || s[j] == ':')) j++;
+                paint(i, j, KEY);
+                st = 2;
+            }
+        } else if (s[i] == '>') {
+            paint(i, ++j, KEY);
+            st = 0;
+        } else if (s[i] == '"' || s[i] == '\'') {
+            e = memchr(s + i + 1, s[i], n - i - 1);
+            j = e ? (u32)(e - s) + 1 : n;
+            paint(i, j, STR);
+        } else if (isw(s[i])) {
+            while (j < n && (isw(s[j]) || s[j] == '-' || s[j] == ':')) j++;
+            paint(i, j, TYP);
+        } else {
+            if (s[i] == '/' || s[i] == '?') paint(i, i + 1, KEY);
+            j++;
+        }
+        i = j;
+    }
+    return st;
+}
+
+static int hl(const char *s, u32 n, int st, u8 *c) {
+    u32 fl = lang->fl, i = 0, j;
+    hc = c;
+    paint(0, n, DEF);
+    if (n > HLMAX) return st;
+    if (!c && !multi) return 0;
+    if (fl & MD) return hl_md(s, n, st);
+    if (fl & XML) return hl_xml(s, n, st);
+    if (fl & DIFF) {
+        if (n) paint(0, n, s[0] == '+' ? STR : s[0] == '-' ? KEY : s[0] == '@' ? FUN : s[0] == ' ' ? DEF : COM);
+        return 0;
+    }
+    if (st == 1) {
+        const char *e = memmem(s, n, lang->bc, strlen(lang->bc));
+        i = e ? (u32)(e - s) + (u32)strlen(lang->bc) : n;
+        paint(0, i, COM);
+        if (!e) return 1;
+    } else if (st) {
+        i = strend(s, n, 0, st);
+        paint(0, i > n ? n : i, STR);
+        if (i > n) return st;
+    } else if (c) {
+        u32 b = 0;
+        while (b < n && (s[b] == ' ' || s[b] == '\t')) b++;
+        if (b < n && s[b] == '#' && fl & PRE) {
+            for (i = b + 1; i < n && s[i] == ' '; ) i++;
+            while (i < n && isw(s[i])) i++;
+            paint(b, i, KEY);
+        } else if (b < n && s[b] == '[' && fl & SECT && s[n - 1] == ']' && !memchr(s, ',', n)) {
+            paint(b, n, TYP);
+            return 0;
+        } else if (b < n && s[b] != '#') {
+            if (fl & COLKEY) while (has(s, n, b, "- ")) b += 2;
+            if (fl & (COLKEY | EQKEY) && !lang->bo && (j = keyend(s, n, b))) paint(b, i = j, TAG);
+            else if (fl & FIRSTW && isw(s[b])) {
+                for (i = b; i < n && !issp(s[i]); ) i++;
+                paint(b, i, KEY);
+            }
+        }
+    }
+    while (i < n) {
+        char ch = s[i];
+        if (!c && plain[(u8)ch]) { i++; continue; }
+        if (has(s, n, i, lang->bo)) {
+            size_t k = strlen(lang->bo);
+            const char *e = memmem(s + i + k, n - i - k, lang->bc, strlen(lang->bc));
+            j = e ? (u32)(e - s) + (u32)strlen(lang->bc) : n;
+            paint(i, j, COM);
+            if (!e) return 1;
+        } else if (has(s, n, i, lang->lc) && (!(fl & HASHWS) || !i || issp(s[i - 1]) || s[i - 1] == ';')) {
+            paint(i, n, COM);
+            return 0;
+        } else if (ch && strchr(lang->q, ch)) {
+            int t = ch == '"' ? 4 : ch == '\'' ? 5 : 6;
+            if (fl & LAX && i && isw(s[i - 1])) { i++; continue; }
+            if (fl & RUSTQ && t == 5) {
+                u32 l = 1;
+                if (i + 1 < n && s[i + 1] != '\\') decode(s + i + 1, n - i - 1, &l);
+                if (i + 1 >= n || (s[i + 1] != '\\' && (i + 1 + l >= n || s[i + 1 + l] != '\''))) {
+                    for (j = i + 1; j < n && isw(s[j]); ) j++;
+                    paint(i, j, TYP);
+                    i = j;
+                    continue;
+                }
+            }
+            if (fl & TRIPLE && n - i > 2 && s[i + 1] == ch && s[i + 2] == ch) j = strend(s, n, i + 3, t -= 2);
+            else j = strend(s, n, i + 1, t);
+            if (j > n) {
+                if (fl & LAX) { i++; continue; }
+                paint(i, n, STR);
+                return t < 4 || (t == 4 && fl & MLDQ) || (t == 6 && fl & MLBT) ? t : 0;
+            }
+            paint(i, j, STR);
+            if (c && fl & COLKEY) {
+                u32 k = j;
+                while (k < n && s[k] == ' ') k++;
+                if (k < n && s[k] == ':') paint(i, j, TAG);
+            }
+            if (c && fl & VAR && t == 4)
+                for (u32 k = i + 1; k + 1 < j; ) {
+                    if (s[k] == '\\') { k += 2; continue; }
+                    if (s[k] != '$') { k++; continue; }
+                    u32 v = varend(s, j - 1, k);
+                    paint(k, v, TAG);
+                    k = v;
+                }
+        } else if (isw(ch) && !(ch >= '0' && ch <= '9')) {
+            for (j = i + 1; j < n && (isw(s[j]) || (fl & DASH && s[j] == '-')); ) j++;
+            if (fl & RUSTQ && j < n && (j - i == 1 || (j - i == 2 && ch == 'b')) && (!i || !isw(s[i - 1])) && s[j - 1] == 'r' && (s[j] == '#' || s[j] == '"')) {
+                u32 h = 0;
+                while (j + h < n && s[j + h] == '#') h++;
+                if (j + h < n && s[j + h] == '"' && h < 200) {
+                    j = strend(s, n, j + h + 1, 8 + (int)h);
+                    paint(i, j > n ? n : j, STR);
+                    if (j > n) return 8 + (int)h;
+                    i = j;
+                    continue;
+                }
+            }
+            if (fl & TRIPLE && j < n && j - i <= 2 && (s[j] == '"' || s[j] == '\'')) paint(i, j, STR);
+            else if (c) {
+                if (inlist(lang->kw, s + i, j - i)) paint(i, j, KEY);
+                else if (inlist(lang->ty, s + i, j - i)) paint(i, j, TYP);
+                else if (fl & CALLS && j < n && s[j] == '(') paint(i, j, FUN);
+                else if ((fl & VAR && j < n && s[j] == '=') || (fl & DASH && j < n && s[j] == ':')) paint(i, j, TAG);
+            }
+        } else if ((ch >= '0' && ch <= '9') || (ch == '#' && fl & DASH)) {
+            for (j = i + 1; j < n && (isw(s[j]) || (s[j] == '.' && j + 1 < n && s[j + 1] >= '0' && s[j + 1] <= '9')); ) j++;
+            paint(i, j, NUM);
+        } else if (ch == '$' && fl & VAR) {
+            paint(i, j = varend(s, n, i), TAG);
+        } else if (ch == '@' && !(fl & RUSTQ)) {
+            for (j = i + 1; j < n && isw(s[j]); ) j++;
+            if (j > i + 1) paint(i, j, TYP);
+        } else j = i + 1;
+        i = j;
+    }
+    return 0;
+}
+
+static void states(u32 l) {         // make the state at the start of line l known
+    for (; hv < l; hv++) {
+        u32 a = lstart(hv), b = lend(hv);
+        *lst(hv + 1) = (u8)hl(span(a, b), b - a, *lst(hv), NULL);
+    }
+}
+
+// ---- file ------------------------------------------------------------------
+
+static char *name;                  // as given, NULL: none yet
+static char msg[256];
+static int crlf, isnew, tabs, iw = 4;       // iw: columns per indent
+static struct stat disk;            // what the file looked like when read or written
+
+static void say(const char *f, ...) {
+    va_list ap;
+    va_start(ap, f);
+    vsnprintf(msg, sizeof msg, f, ap);
+    va_end(ap);
+}
+
+static void die(const char *what, const char *why) {
+    str o = { 0 };
+    sputs(&o, "cano: "); sputs(&o, what); sputs(&o, ": "); sputs(&o, why); sputs(&o, "\n");
+    wall(2, o.p, o.n);
+    exit(1);
+}
+
+static void index_lines(u32 n) {    // text sits behind the gap, cursor at 0
+    size_t have = 2048 + n / 32, k = 1024;
+    lo = grow(lo, have * sizeof *lo);
+    lo[0] = 0;
+    lgs = 1;
+    lge = 1024;
+    const char *b = buf + ge;
+    for (const char *q = b; (q = memchr(q, '\n', (size_t)(b + n - q))); ) {
+        q++;
+        if (k == have) { have += have / 2; lo = grow(lo, have * sizeof *lo); }
+        lo[k++] = n - (u32)(q - b);
+    }
+    lcap = (u32)k;
+    ls = grow(ls, k);
+    ls[0] = 0;
+    hv = 0;
+}
+
+static void guess_indent(void) {
+    u32 t = 0, s = 0, min = 8;
+    for (u32 l = 0; l < nlines() && l < 2000; l++) {
+        u32 a = lstart(l), e = lend(l), k = 0;
+        if (a < e && at(a) == '\t') t++;
+        while (a + k < e && k < 9 && at(a + k) == ' ') k++;
+        if (k >= 2 && k <= 8 && k % 2 == 0 && a + k < e) { s++; if (k < min) min = k; }
+    }
+    tabs = t > s || (!t && !s && lang && lang->fl & USETAB);
+    if (s) iw = (int)min;
+}
+
+static void load(void) {
+    u32 gap = 65536;
+    size_t have = gap + 4096, n = gap;
+    int fd = name ? open(name, O_RDONLY | O_CLOEXEC) : -1;
+    if (name && fd < 0 && errno != ENOENT) die(name, strerror(errno));
+    isnew = fd < 0;
+    if (fd >= 0) {
+        if (fstat(fd, &disk)) die(name, strerror(errno));
+        if (S_ISDIR(disk.st_mode)) die(name, "ist ein Verzeichnis");
+        if (disk.st_size > MAXLEN) die(name, "Datei zu groß (max. 4 GB)");
+        have = gap + (size_t)disk.st_size + 4096;
+    }
+    buf = grow(NULL, have);
+    while (fd >= 0) {               // /proc files report size 0, so read to the end
+        if (n == have) { have += have / 2; buf = grow(buf, have); }
+        ssize_t r = read(fd, buf + n, have - n);
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) die(name, strerror(errno));
+        if (!r) break;
+        n += (size_t)r;
+        if (n - gap > MAXLEN) die(name, "Datei zu groß (max. 4 GB)");
+    }
+    if (fd >= 0) close(fd);
+    gs = 0;
+    ge = gap;
+    bcap = (u32)n;
+    index_lines(len());
+    if (nlines() > 1 && lend(0) > 0 && at(lend(0) - 1) == '\r') {
+        // CRLF is hidden while editing, but only if really every line has it.
+        u32 l = 0;
+        while (l + 1 < nlines() && lend(l) > lstart(l) && at(lend(l) - 1) == '\r') l++;
+        if (l + 1 == nlines()) {
+            char *w = buf + ge, *e = buf + bcap;
+            for (char *r = w; r < e; r++) if (!(*r == '\r' && r + 1 < e && r[1] == '\n')) *w++ = *r;
+            bcap = (u32)(w - buf);
+            crlf = 1;
+            index_lines(len());
+        }
+    }
+    pick_lang(name ? name : "");
+    guess_indent();
+    if (len() && memchr(buf + ge, 0, len() < 8192 ? len() : 8192)) say("Binärdatei");
+    else if (name && !isnew && access(name, W_OK)) say("Schreibgeschützt");
+    else if (name && isnew) say("Neue Datei");
+}
+
+static int writeout(int fd) {
+    if (!crlf) return wall(fd, buf, gs) || wall(fd, buf + ge, bcap - ge) ? -1 : 0;
+    str o = { 0 };
+    int r = 0;
+    for (u32 l = 0, n = nlines(); l < n && !r; l++) {
+        u32 a = lstart(l), b = lend(l);
+        sadd(&o, span(a, b), b - a);
+        if (l + 1 < n) sadd(&o, "\r\n", 2);
+        if (o.n > 65536 || l + 1 == n) { r = wall(fd, o.p, o.n); o.n = 0; }
+    }
+    free(o.p);
+    return r;
+}
+
+// Write next to the file and rename, so a crash or a full disk cannot leave half
+// a file. 1: not possible here (hard link, ACL, foreign owner, mount point).
+static int save_rename(const char *path, const struct stat *st) {
+    char tmp[PATH_MAX + 16];
+    const char *base = strrchr(path, '/') + 1;
+    if (!S_ISREG(st->st_mode) || st->st_nlink > 1 || listxattr(path, NULL, 0) > 0) return 1;
+    snprintf(tmp, sizeof tmp, "%.*s.%s.XXXXXX", (int)(base - path), path, base);
+    int fd = mkostemp(tmp, O_CLOEXEC), r = 1;
+    if (fd < 0) return 1;
+    struct stat own;
+    if (fstat(fd, &own) || ((own.st_uid != st->st_uid || own.st_gid != st->st_gid) && fchown(fd, st->st_uid, st->st_gid))
+        || fchmod(fd, st->st_mode & 07777)) goto out;
+    r = -1;
+    if (writeout(fd) || fsync(fd)) goto out;
+    r = rename(tmp, path) ? 1 : 0;
+out:;
+    int e = errno;
+    close(fd);
+    if (r) unlink(tmp);
+    errno = e;
+    return r;
+}
+
+static int save_inplace(const char *path) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0666), r = -1;
+    if (fd < 0) return -1;
+    gap_to(len());                  // sysfs wants everything in one write
+    struct stat st;
+    if (!writeout(fd) && !fstat(fd, &st)) {
+        off_t end = lseek(fd, 0, SEEK_CUR);
+        r = S_ISREG(st.st_mode) && (ftruncate(fd, end) || (fsync(fd) && errno != EINVAL)) ? -1 : 0;
+    }
+    int e = errno;
+    if (close(fd) && !r) { r = -1; e = errno; }
+    errno = e;
+    return r;
+}
+
+static int ask(const char *q);
+static int prompt(const char *label, str *s);
+
+static int save(void) {
+    struct stat st;
+    if (!name) {
+        static str s;
+        if (!prompt("Speichern als: ", &s) || !s.n) return 0;
+        sadd(&s, "", 1);
+        if (!stat(s.p, &st) && ask("Datei existiert schon. Überschreiben? (j/n)") != 'j') { s.n--; return 0; }
+        name = strdup(s.p);
+        pick_lang(name);
+        isnew = 1;
+        disk = (struct stat){ 0 };
+    }
+    char path[PATH_MAX];
+    int there = !stat(name, &st) && realpath(name, path), r = 1;
+    if (there && !isnew) {
+        if (st.st_mtim.tv_sec != disk.st_mtim.tv_sec || st.st_mtim.tv_nsec != disk.st_mtim.tv_nsec || st.st_size != disk.st_size) {
+            if (ask("Datei wurde inzwischen von außen geändert. Überschreiben? (j/n)") != 'j') return 0;
+        } else if (!modified()) { say("Keine Änderungen"); return 1; }
+    }
+    if (isnew && len() && at(len() - 1) != '\n') { step(OTHER); change(len(), 0, "\n", 1); }
+    if (there && access(path, W_OK)) r = -1;
+    else if (there) r = save_rename(path, &st);
+    if (r == 1) r = save_inplace(there ? path : name);
+    if (r) { say("Nicht gespeichert: %s", strerror(errno)); return 0; }
+    stat(name, &disk);
+    isnew = 0;
+    saved = uidx;
+    lastkind = 0;
+    say("Gespeichert, %u Zeilen", nlines() - (len() && at(len() - 1) == '\n'));
+    return 1;
+}
+
+// ---- terminal --------------------------------------------------------------
+
+#define ON "\033[?1049h\033[?7l\033[?2004h\033[?1002h\033[?1006h\033[22;0t"
+#define OFF "\033[23;0t\033[?1006l\033[?1002l\033[?2004l\033[?7h\033[?25h\033[0m\033[?1049l"
+
+static struct termios tty0;
+static int raw;
+static volatile sig_atomic_t resized = 1, quitsig;
+
+static void restore(void) {
+    if (!raw) return;
+    raw = 0;
+    wall(1, OFF, sizeof OFF - 1);
+    tcsetattr(0, TCSAFLUSH, &tty0);
+}
+
+// Last resort when the terminal goes away or something crashes: unsaved text
+// goes to <name>.cano-save. Uses only what a signal handler may.
+static void rescue(void) {
+    static char p[PATH_MAX];
+    if (buf && modified()) {
+        size_t n = name ? strlen(name) : 0;
+        if (n + 16 < sizeof p) {
+            if (n) memcpy(p, name, n); else { memcpy(p, "unbenannt", 9); n = 9; }
+            memcpy(p + n, ".cano-save", 11);
+            int fd = -1;
+            for (char d = '1'; fd < 0 && d <= '9'; d++) {
+                fd = open(p, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+                if (fd < 0) { p[n + 10] = d; p[n + 11] = 0; }
+            }
+            if (fd >= 0) { wall(fd, buf, gs); wall(fd, buf + ge, bcap - ge); close(fd); }
+        }
+    }
+    restore();
+}
+
+static void on_signal(int s) { if (s == SIGWINCH) resized = 1; else quitsig = s; }
+static void on_crash(int s) { rescue(); raise(s); }     // SA_RESETHAND: the second one kills
+
+static void term_init(void) {
+    if (!isatty(0) || !isatty(1) || tcgetattr(0, &tty0)) die("Terminal", "braucht ein Terminal");
+    struct sigaction sa = { .sa_handler = on_signal };
+    sigaction(SIGWINCH, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+    sa = (struct sigaction){ .sa_handler = on_crash, .sa_flags = SA_RESETHAND };
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGABRT, &sa, NULL);
+    struct termios t = tty0;
+    cfmakeraw(&t);
+    tcsetattr(0, TCSAFLUSH, &t);
+    raw = 1;
+    wall(1, ON, sizeof ON - 1);
+}
+
+// ---- drawing ---------------------------------------------------------------
+
+static int rows, cols, gw;          // text rows, columns, gutter width
+static u32 top, left;
+static int follow = 1;              // bring the cursor into view on the next draw
+static uint64_t *rowh;
+static u8 *rowst;                   // highlighter state each row was drawn with
+static str out, row;
+static str *pr;                     // prompt being typed
+static const char *prlabel;
+
+static u32 putcells(str *o, const char *s, u32 n, u32 max) {
+    u32 used = 0;
+    int w, odd;
+    for (u32 i = 0, l; i < n; i += l) {
+        l = clus(s + i, n - i, &w, &odd);
+        if (odd) w = 1;
+        if (used + (u32)w > max) break;
+        if (odd) sputs(o, "?"); else sadd(o, s + i, l);
+        used += (u32)w;
+    }
+    return used;
+}
+
+static u32 width(const char *s) { static str t; t.n = 0; return putcells(&t, s, (u32)strlen(s), UINT32_MAX); }
+
+static int selrange(u32 *a, u32 *b) {
+    *a = sel && anchor < cur ? anchor : cur;
+    *b = sel && anchor > cur ? anchor : cur;
+    return *a != *b;
+}
+
+static void set_attr(int a) {
+    sputs(&row, "\033[0;");
+    sputs(&row, a == 100 ? "7" : a == 101 ? "31;7" : sgr[a]);
+    sputs(&row, "m");
+}
+
+static void draw_line(u32 l, int here, u32 sa, u32 sb) {
+    static u8 *c;
+    static u32 ccap;
+    char t[48];
+    u32 a = lstart(l), n = lend(l) - a, i = 0, col = 0, end = left + (u32)(cols - gw);
+    int attr = 0;
+    if (gw) sadd(&row, t, (size_t)snprintf(t, sizeof t, "\033[%sm%*u \033[0m", here ? "0" : "38;5;240", gw - 1, l + 1));
+    if (lang && n >= ccap) c = grow(c, ccap = n + n / 2 + 256);
+    sb = sb > a ? sb - a : 0;       // selection relative to the line from here on
+    sa = sa > a ? sa - a : 0;
+    const char *s = span(a, a + n);
+    if (lang) {
+        int st = hl(s, n, *lst(l), c);
+        if (hv == l && l + 1 < nlines()) { *lst(l + 1) = (u8)st; hv++; }
+    }
+    while (i < n && col < end) {
+        int w, odd = 0;
+        u32 j = i;
+        if (col >= left) {          // the usual case: a run of ASCII in one colour
+            u32 stop = n - i < end - col ? n : i + (end - col);
+            if (i < sa && sa < stop) stop = sa;
+            if (i < sb && sb < stop) stop = sb;
+            while (j < stop && s[j] >= 0x20 && s[j] < 0x7f && (j + 1 == n || !(s[j + 1] & 0x80)) && (!lang || c[j] == c[i])) j++;
+            if (j > i) {
+                int now = i >= sa && i < sb ? 100 : lang ? c[i] : DEF;
+                if (now != attr) set_attr(attr = now);
+                sadd(&row, s + i, j - i);
+                col += j - i;
+                i = j;
+                continue;
+            }
+        }
+        j = i + 1;
+        if (s[i] == '\t') w = TABW - (int)(col % TABW);
+        else j = i + clus(s + i, n - i, &w, &odd);
+        if (col + (u32)w > left) {
+            int now = i >= sa && i < sb ? 100 : odd ? 101 : lang ? c[i] : DEF;
+            if (now != attr) set_attr(attr = now);
+            if (s[i] == '\t' || col < left || col + (u32)w > end) {
+                for (u32 k = col < left ? left : col; k < col + (u32)w && k < end; k++) sadd(&row, " ", 1);
+            } else if (odd) {
+                if (w == 2) { t[0] = '^'; t[1] = s[i] ^ 0x40; sadd(&row, t, 2); } else sputs(&row, "\ufffd");
+            } else {
+                sadd(&row, s + i, j - i);
+                // Terminals disagree about long sequences: set the column ourselves.
+                if (j - i > 3) sadd(&row, t, (size_t)snprintf(t, sizeof t, "\033[%uG", (u32)gw + col + (u32)w - left + 1));
+            }
+        }
+        i = j;
+        col += (u32)w;
+    }
+    if (i == n && n >= sa && n < sb && col >= left && col < end) sputs(&row, "\033[0;7m ");
+}
+
+static void flush_row(int r) {
+    char t[32];
+    uint64_t h = 0xcbf29ce484222325u;
+    for (size_t i = 0; i < row.n; i++) h = (h ^ (u8)row.p[i]) * 0x100000001b3u;
+    if (rowh[r] != h) {
+        rowh[r] = h;
+        sadd(&out, t, (size_t)snprintf(t, sizeof t, "\033[%d;1H\033[0m\033[2K", r + 1));
+        sadd(&out, row.p, row.n);
+    }
+    row.n = 0;
+}
+
+static u32 draw_status(u32 cl, u32 cc) {
+    static const char hint[] = "^S Speichern  ^Q Beenden  ^F Suchen  ^Z Zurück  F1 Mehr";
+    u32 w = 0, W = (u32)cols, curx = 0;
+    sputs(&row, "\033[0;7m");
+    if (pr) {
+        char *s = pr->p;
+        u32 n = (u32)pr->n, l;
+        int cw, odd;
+        w = putcells(&row, prlabel, (u32)strlen(prlabel), W);
+        u32 rw = 0;
+        for (u32 i = 0; i < n; i += l) { l = clus(s + i, n - i, &cw, &odd); rw += odd ? 1 : (u32)cw; }
+        while (n && w + rw + 1 > W) { l = clus(s, n, &cw, &odd); rw -= odd ? 1 : (u32)cw; s += l; n -= l; }
+        w += putcells(&row, s, n, W - w);
+        curx = w + 1;
+        if (msg[0] && w + width(msg) + 4 < W) { sputs(&row, "   "); w += 3 + putcells(&row, msg, (u32)strlen(msg), W); }
+    } else {
+        char right[96];
+        const char *nm = name ? name : "[Neu]", *mid = msg[0] ? msg : hint;
+        if (width(nm) > W / 3 && strrchr(nm, '/')) nm = strrchr(nm, '/') + 1;
+        snprintf(right, sizeof right, "Zeile %u/%u  Spalte %u ", cl + 1, nlines(), cc + 1);
+        u32 rw = width(right), mw = width(mid);
+        sputs(&row, " ");
+        w = 1 + putcells(&row, nm, (u32)strlen(nm), W > 4 ? W - 4 : 0);
+        if (modified()) { sputs(&row, " *"); w += 2; }
+        if (msg[0] || w + mw + rw + 6 <= W) {
+            sputs(&row, "   ");
+            w += 3 + putcells(&row, mid, (u32)strlen(mid), W > w + 3 ? W - w - 3 : 0);
+        }
+        if (w + rw + 1 <= W) {
+            for (; w + rw < W; w++) sputs(&row, " ");
+            w += putcells(&row, right, (u32)strlen(right), rw);
+        }
+    }
+    for (; w < W; w++) sputs(&row, " ");
+    return curx;
+}
+
+static void draw(void) {
+    char t[64];
+    if (resized) {
+        struct winsize ws;
+        resized = 0;
+        if (ioctl(1, TIOCGWINSZ, &ws) || !ws.ws_col || !ws.ws_row) ws = (struct winsize){ .ws_row = 24, .ws_col = 80 };
+        rows = ws.ws_row > 1 ? ws.ws_row - 1 : 1;
+        cols = ws.ws_col;
+        rowh = grow(rowh, sizeof *rowh * (size_t)(rows + 1));
+        rowst = grow(rowst, (size_t)rows);
+        d0 = 0;
+        d1 = UINT32_MAX;
+        memset(rowh, 0, sizeof *rowh * (size_t)(rows + 1));
+        sputs(&out, "\033[2J");
+    }
+    u32 n = nlines(), cl = lineof(cur), cc = colat(cl, cur), sa, sb;
+    gw = 4;
+    for (u32 v = n; v >= 1000; v /= 10) gw++;
+    if (cols < 30) gw = 0;
+    u32 W = (u32)(cols - gw), R = (u32)rows;
+    if (follow) {
+        if (cl < top || cl >= top + R) {
+            int near = cl + 2 >= top && cl < top + R + 2;
+            top = near ? (cl < top ? cl : cl - R + 1) : cl > R / 2 ? cl - R / 2 : 0;
+        }
+        if (cc < left) left = cc > W / 4 ? cc - W / 4 : 0;
+        if (cc >= left + W) left = cc - W + 1 + W / 4;
+        if (left && cc < W) left = 0;
+    }
+    if (top >= n) top = n - 1;
+    int marked = selrange(&sa, &sb);
+    static u32 ptop, pleft, pcl;
+    static int pgw, pmarked;
+    int same = top == ptop && left == pleft && gw == pgw && !marked && !pmarked;
+    sputs(&out, "\033[?2026h\033[?25l");
+    for (int r = 0; r < rows; r++) {
+        u32 l = top + (u32)r;
+        if (lang && l < n) states(l);
+        u8 st = lang && l < n ? *lst(l) : 0;
+        if (same && (l < d0 || l > d1) && l != cl && l != pcl && rowst[r] == st) continue;
+        rowst[r] = st;
+        if (l < n) draw_line(l, l == cl, sa, sb);
+        flush_row(r);
+    }
+    ptop = top; pleft = left; pcl = cl; pgw = gw; pmarked = marked;
+    d0 = UINT32_MAX;
+    d1 = 0;
+    u32 px = draw_status(cl, cc);
+    flush_row(rows);
+    if (pr) sadd(&out, t, (size_t)snprintf(t, sizeof t, "\033[0m\033[%d;%uH\033[?25h", rows + 1, px));
+    else if (cl >= top && cl < top + R && cc >= left && cc < left + W)
+        sadd(&out, t, (size_t)snprintf(t, sizeof t, "\033[0m\033[%u;%uH\033[?25h", cl - top + 1, (u32)gw + cc - left + 1));
+    sputs(&out, "\033[?2026l");
+    wall(1, out.p, out.n);
+    out.n = 0;
+}
+
+static void title(void) {
+    str o = { 0 };
+    const char *b = name && strrchr(name, '/') ? strrchr(name, '/') + 1 : name ? name : "cano";
+    sputs(&o, "\033]2;");
+    putcells(&o, b, (u32)strlen(b), 200);
+    sputs(&o, "\033\\");
+    wall(1, o.p, o.n);
+    free(o.p);
+}
+
+// ---- keys ------------------------------------------------------------------
+
+enum {
+    K_NONE = 0x200000, K_MORE, K_TEXT, K_PASTE, K_MOUSE, K_ESC, K_UP, K_DOWN, K_RIGHT, K_LEFT,
+    K_HOME, K_END, K_PGUP, K_PGDN, K_DEL, K_BTAB, K_F1, K_F3,
+    SHIFT = 1 << 24, ALT = 1 << 25, CTRL = 1 << 26,
+};
+#define C(x) ((x) & 31)
+
+static str in;
+static size_t ipos, scanned;        // scanned: how far a missing terminator was looked for
+static char *kt;                    // K_TEXT, K_PASTE
+static u32 kn;
+static int mb, mx, my, mup;         // K_MOUSE
+
+// Appends input. 0: nothing within ms.
+static int fill(int ms) {
+    for (;;) {
+        if (quitsig) { rescue(); _exit(1); }
+        int r = poll(&(struct pollfd){ 0, POLLIN, 0 }, 1, ms);
+        if (r < 0 && errno == EINTR) { if (resized) return 1; continue; }
+        if (r == 0) return 0;
+        if (in.cap - in.n < 16384) { in.cap = in.cap * 2 + 32768; in.p = grow(in.p, in.cap); }
+        ssize_t n = read(0, in.p + in.n, in.cap - in.n);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (n <= 0) { rescue(); _exit(1); }
+        in.n += (size_t)n;
+        return 1;
+    }
+}
+
+static int parse(void) {
+    char *p = in.p + ipos;
+    size_t n = in.n - ipos;
+    u8 c = (u8)p[0];
+    if (c == 0x7f || (c < 0x20 && c != 0x1b)) { ipos++; return c; }
+    if (c != 0x1b) {                // a run of text, up to the last complete character
+        size_t i = 0;
+        while (i < n && (u8)p[i] >= 0x20 && p[i] != 0x7f) {
+            u32 l, cp = decode(p + i, n - i > 4 ? 4 : (u32)(n - i), &l);
+            if (cp == BADCP) {
+                if (n - i < 4 && (u8)p[i] >= 0xc2) break;
+                if (i) break;
+                ipos++;             // not UTF-8, cannot come from a keyboard
+                return K_NONE;
+            }
+            i += l;
+        }
+        if (!i) return K_MORE;
+        kt = p;
+        kn = (u32)i;
+        ipos += i;
+        return K_TEXT;
+    }
+    if (n < 2) return K_MORE;
+    if (p[1] == 'O') {
+        if (n < 3) return K_MORE;
+        ipos += 3;
+        switch (p[2]) {
+        case 'A': return K_UP; case 'B': return K_DOWN; case 'C': return K_RIGHT; case 'D': return K_LEFT;
+        case 'H': return K_HOME; case 'F': return K_END; case 'P': return K_F1; case 'R': return K_F3;
+        }
+        return K_NONE;
+    }
+    if (p[1] == ']' || p[1] == 'P' || p[1] == '_' || p[1] == '^') {     // reply that came too late
+        size_t i = scanned > 2 ? scanned : 2;
+        while (i < n && p[i] != 7 && !(p[i] == 0x1b && i + 1 < n && p[i + 1] == '\\')) i++;
+        if (i == n) { scanned = n - 1; return K_MORE; }
+        ipos += i + (p[i] == 7 ? 1 : 2);
+        return K_NONE;
+    }
+    if (p[1] != '[') { ipos += p[1] == 0x1b ? 1 : 2; return p[1] == 0x1b ? K_ESC : ALT | (u8)p[1]; }
+    if (n > 2 && p[2] == '[') {     // Linux console: F1 = ESC [ [ A
+        if (n < 4) return K_MORE;
+        ipos += 4;
+        return p[3] == 'A' ? K_F1 : p[3] == 'C' ? K_F3 : K_NONE;
+    }
+    size_t i = 2;
+    int v[4] = { 0 }, k = 0, mouse = n > 2 && p[2] == '<';
+    for (; i < n && !((u8)p[i] >= 0x40 && (u8)p[i] <= 0x7e); i++) {
+        if (p[i] == ';' && k < 3) k++;
+        else if (p[i] >= '0' && p[i] <= '9' && v[k] < 100000) v[k] = v[k] * 10 + p[i] - '0';
+    }
+    if (i == n) return K_MORE;
+    char f = p[i++];
+    if (f == '~' && v[0] == 200) {
+        size_t from = scanned > i ? scanned : i;
+        char *e = memmem(p + from, n - from, "\033[201~", 6);
+        kt = p + i;
+        if (!e) { scanned = n - i > 6 ? n - 6 : i; kn = (u32)(n - i); return K_MORE; }
+        kn = (u32)(e - kt);
+        ipos += (size_t)(e - p) + 6;
+        return K_PASTE;
+    }
+    ipos += i;
+    if (mouse) {
+        mb = v[0]; mx = v[1]; my = v[2]; mup = f == 'm';
+        return K_MOUSE;
+    }
+    int m = v[1] ? v[1] - 1 : 0, r = K_NONE;
+    switch (f) {
+    case 'A': r = K_UP; break;
+    case 'B': r = K_DOWN; break;
+    case 'C': r = K_RIGHT; break;
+    case 'D': r = K_LEFT; break;
+    case 'H': r = K_HOME; break;
+    case 'F': r = K_END; break;
+    case 'P': r = K_F1; break;
+    case 'R': r = K_F3; break;
+    case 'Z': return K_BTAB;
+    case '~':
+        switch (v[0]) {
+        case 1: case 7: r = K_HOME; break;
+        case 4: case 8: r = K_END; break;
+        case 3: r = K_DEL; break;
+        case 5: r = K_PGUP; break;
+        case 6: r = K_PGDN; break;
+        case 11: r = K_F1; break;
+        case 13: r = K_F3; break;
+        }
+    }
+    return r == K_NONE ? r : r | (m & 1 ? SHIFT : 0) | (m & 2 ? ALT : 0) | (m & 4 ? CTRL : 0);
+}
+
+// Next key. Draws whenever there is nothing left to process.
+static int key(void) {
+    for (;;) {
+        if (ipos == in.n) {
+            in.n = ipos = 0;
+            if (resized || !poll(&(struct pollfd){ 0, POLLIN, 0 }, 1, 0)) draw();
+            fill(-1);
+            continue;
+        }
+        int k = parse();
+        if (k != K_MORE) { scanned = 0; return k; }
+        size_t had = in.n;
+        int esc = had - ipos == 1;
+        if (fill(esc ? 30 : 1000) || in.n > had) continue;
+        int paste = in.n - ipos > 6 && !memcmp(in.p + ipos, "\033[200~", 6);
+        ipos = in.n;
+        scanned = 0;
+        return esc ? K_ESC : paste ? K_PASTE : K_NONE;
+    }
+}
+
+static int prkey(int k) {           // edit the prompt text, 1: changed
+    if (k == K_TEXT || k == K_PASTE) {
+        u32 n = 0;
+        while (n < kn && (u8)kt[n] >= 0x20) n++;
+        sadd(pr, kt, n);
+        return n > 0;
+    }
+    if ((k == 0x7f || k == 8) && pr->n) {
+        size_t i = pr->n - 1;
+        while (k != 8 && i && ((u8)pr->p[i] & 0xc0) == 0x80) i--;
+        pr->n = k == 8 ? 0 : i;
+        return 1;
+    }
+    return 0;
+}
+
+static int prompt(const char *label, str *s) {
+    int ok = 0;
+    prlabel = label;
+    pr = s;
+    msg[0] = 0;
+    for (int k; (k = key()) != K_ESC && k != C('q') && k != C('c'); ) {
+        if (k == '\r' || k == '\n') { ok = 1; break; }
+        prkey(k);
+    }
+    pr = NULL;
+    return ok;
+}
+
+static int ask(const char *q) {
+    static str none;
+    prlabel = q;
+    pr = &none;
+    msg[0] = 0;
+    int r = 0;
+    while (!r) {
+        int k = key();
+        if (k == K_ESC || k == C('q') || k == C('c')) r = 27;
+        if (k == K_TEXT) r = kt[0] | 32;
+        if (r == 'y') r = 'j';
+        if (r && r != 27 && r != 'j' && r != 'n') r = 0;
+    }
+    pr = NULL;
+    return r;
+}
+
+// ---- clipboard -------------------------------------------------------------
+
+static str clip;
+static int clipline;                // whole line, pasted above the current one
+static int osc = 1;                 // terminal answers: 1 maybe, 2 yes, 0 no
+
+static void set_clip(u32 a, u32 b) {
+    static const char d[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    clip.n = 0;
+    sadd(&clip, span(a, b), b - a);
+    if (clip.n > (32u << 20)) { say("Zu groß für die Zwischenablage, nur hier im Editor kopiert"); osc = 0; return; }
+    str o = { 0 };
+    sputs(&o, "\033]52;c;");
+    const u8 *s = (const u8 *)clip.p;
+    for (size_t i = 0; i < clip.n; i += 3) {
+        size_t k = clip.n - i;
+        u32 v = (u32)s[i] << 16 | (k > 1 ? (u32)s[i + 1] << 8 : 0) | (k > 2 ? s[i + 2] : 0);
+        char q[4] = { d[v >> 18], d[v >> 12 & 63], k > 1 ? d[v >> 6 & 63] : '=', k > 2 ? d[v & 63] : '=' };
+        sadd(&o, q, 4);
+    }
+    sputs(&o, "\033\\");
+    wall(1, o.p, o.n);
+    free(o.p);
+}
+
+static u32 fix_newlines(char *p, u32 n) {
+    u32 w = 0;
+    for (u32 i = 0; i < n; i++) {
+        if (p[i] == '\r') { p[w++] = '\n'; if (i + 1 < n && p[i + 1] == '\n') i++; }
+        else p[w++] = p[i];
+    }
+    return w;
+}
+
+static long long now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
+}
+
+// Asks the terminal; without an answer clip stays what was copied in here.
+static void get_clip(void) {
+    if (!osc) return;
+    wall(1, "\033]52;c;?\033\\", 10);
+    long long until = now_ms() + (osc == 2 ? 2000 : 500);
+    size_t from = ipos;
+    char *s = NULL;
+    for (;;) {
+        if (!s && in.n - from >= 5 && !(s = memmem(in.p + from, in.n - from, "\033]52;", 5))) from = in.n - 4;
+        if (s) {
+            size_t a = (size_t)(s - in.p), i = from > a + 5 ? from : a + 5;
+            while (i < in.n && in.p[i] != 7 && in.p[i] != 0x1b) i++;
+            if (i < in.n && (in.p[i] == 7 || i + 1 < in.n)) {
+                str got = { 0 };
+                char *b = memchr(s + 5, ';', i - a - 5);
+                u32 v = 0;
+                int bits = 0;
+                for (b = b ? b + 1 : in.p + i; b < in.p + i; b++) {
+                    int x = *b >= 'A' && *b <= 'Z' ? *b - 'A' : *b >= 'a' && *b <= 'z' ? *b - 'a' + 26
+                          : *b >= '0' && *b <= '9' ? *b - '0' + 52 : *b == '+' ? 62 : *b == '/' ? 63 : -1;
+                    if (x < 0) continue;
+                    v = v << 6 | (u32)x;
+                    if ((bits += 6) >= 8) { bits -= 8; char ch = (char)(v >> bits); sadd(&got, &ch, 1); }
+                }
+                size_t e = i + (in.p[i] == 7 ? 1 : 2);
+                memmove(in.p + a, in.p + e, in.n - e);
+                in.n -= e - a;
+                got.n = fix_newlines(got.p, (u32)got.n);
+                if (got.n && (got.n != clip.n || memcmp(got.p, clip.p, got.n))) {
+                    free(clip.p);
+                    clip = got;
+                    clipline = 0;
+                } else free(got.p);
+                osc = 2;
+                return;
+            }
+            from = i;
+        }
+        long long ms = until - now_ms();
+        size_t at0 = s ? (size_t)(s - in.p) : 0;
+        if (ms <= 0 || !fill((int)ms)) { if (osc == 1) osc = 0; return; }
+        if (s) s = in.p + at0;      // fill may have moved the buffer
+    }
+}
+
+// ---- search ----------------------------------------------------------------
+
+static str query;
+
+static int upper(u8 c, u8 before) { return (c >= 'A' && c <= 'Z') || (before == 0xc3 && c >= 0x80 && c <= 0x9e && c != 0x97); }
+
+static int matches(const char *p, const char *q, u32 n) {       // q is lower case
+    for (u32 i = 0; i < n; i++) {
+        if (p[i] == q[i]) continue;
+        if (!upper((u8)p[i], i ? (u8)p[i - 1] : 0) || ((u8)p[i] | 0x20) != (u8)q[i]) return 0;
+    }
+    return 1;
+}
+
+// Case matters only if the query contains a capital. dir < 0: last hit in front
+// of from. Wraps around. UINT32_MAX: none.
+static u32 find(u32 from, int dir) {
+    u32 n = (u32)query.n, tot = len(), fold = 1;
+    const char *q = query.p;
+    if (!n || n > tot) return UINT32_MAX;
+    for (u32 i = 0; i < n; i++) if (upper((u8)q[i], i ? (u8)q[i - 1] : 0)) fold = 0;
+    gap_to(tot);
+    if (dir < 0) {
+        for (u32 k = 0, p = from; k <= tot; k++) {
+            p = p ? p - 1 : tot;
+            if (p <= tot - n && (fold ? matches(buf + p, q, n) : !memcmp(buf + p, q, n))) return p;
+        }
+        return UINT32_MAX;
+    }
+    for (int pass = 0; pass < 2; pass++) {
+        u32 a = pass ? 0 : from, e = pass && from + n < tot ? from + n : tot;
+        if (e < a + n) continue;
+        if (!fold) {
+            char *h = memmem(buf + a, e - a, q, n);
+            if (h) return (u32)(h - buf);
+            continue;
+        }
+        u8 c = (u8)q[0], C = c >= 'a' && c <= 'z' ? c ^ 32 : c;
+        for (const u8 *p = (u8 *)buf + a, *l = (u8 *)buf + (e - n); p <= l; p++)
+            if ((*p == c || *p == C) && matches((char *)p, q, n)) return (u32)(p - (u8 *)buf);
+    }
+    return UINT32_MAX;
+}
+
+static int hit(u32 p) {
+    if (p == UINT32_MAX) { say("Nicht gefunden"); return 0; }
+    anchor = p;
+    cur = p + (u32)query.n;
+    sel = 1;
+    want = -1;
+    return 1;
+}
+
+static void search(void) {
+    u32 c0 = cur, a0 = anchor, s0 = (u32)sel, a, b;
+    int fresh = 1;
+    if (selrange(&a, &b) && b - a < 200 && !memchr(span(a, b), '\n', b - a)) {
+        query.n = 0;
+        sadd(&query, span(a, b), b - a);
+    }
+    c0 = a;
+    pr = &query;
+    prlabel = "Suchen: ";
+    say("Enter fertig  Pfeile weiter/zurück  Esc abbrechen");
+    for (;;) {
+        int k = key();
+        msg[0] = 0;
+        if (k == '\r' || k == '\n') {
+            if (fresh) hit(find(c0, 1));
+            break;
+        }
+        if (k == K_ESC || k == C('q') || k == C('c')) { cur = s0 && a0 == a ? b : c0; anchor = a0; sel = (int)s0; break; }
+        if (k == K_DOWN || k == K_F3 || k == C('f')) hit(find(fresh ? c0 : cur, 1));
+        else if (k == K_UP || k == (K_F3 | SHIFT)) hit(find(sel ? anchor : cur, -1));
+        else {
+            if (fresh && (k == K_TEXT || k == K_PASTE || k == 0x7f)) { query.n = 0; if (k == 0x7f) { fresh = 0; continue; } }
+            if (!prkey(k)) continue;
+            if (!query.n || !hit(find(c0, 1))) { cur = c0; sel = 0; }
+        }
+        fresh = 0;
+        follow = 1;
+    }
+    pr = NULL;
+}
+
+// ---- commands --------------------------------------------------------------
+
+static void put(const char *s, u32 n, int kind) {
+    u32 a, b;
+    if ((uint64_t)len() + n > MAXLEN) { say("Datei zu groß (max. 4 GB)"); return; }
+    if (selrange(&a, &b)) lastkind = 0;
+    else if (kind == TYPE && cur && issp(at(cur - 1)) && !issp(s[0])) lastkind = 0;   // undo word by word
+    replace(a, b, s, n, kind);
+}
+
+static void rub(u32 a, u32 b, int kind) {
+    u32 x, y;
+    if (selrange(&x, &y)) { a = x; b = y; kind = OTHER; }
+    if (a != b) replace(a, b, "", 0, kind);
+}
+
+static void go(u32 p, int k) {
+    if (!(k & SHIFT)) sel = 0;
+    else if (!sel) { anchor = cur; sel = 1; }
+    cur = p;
+    want = -1;
+}
+
+static void vert(long d, int k) {
+    u32 l = lineof(cur), n = nlines();
+    long w = want >= 0 ? want : (long)colat(l, cur), t = (long)l + d;
+    if (t < 0) go(0, k);
+    else if (t >= (long)n) go(len(), k);
+    else go(offat((u32)t, (u32)w), k);
+    want = w;
+}
+
+static void newline(void) {
+    str s = { 0 };
+    u32 a, b;
+    selrange(&a, &b);
+    u32 p = lstart(lineof(a));
+    sputs(&s, "\n");
+    for (; p < a && (at(p) == ' ' || at(p) == '\t'); p++) { char c = at(p); sadd(&s, &c, 1); }
+    put(s.p, (u32)s.n, TYPE);
+    free(s.p);
+}
+
+static void indent(int out) {
+    u32 a, b, k = 0;
+    int had = selrange(&a, &b);
+    u32 l0 = lineof(a), l1 = lineof(b);
+    if (l1 > l0 && lstart(l1) == b) l1--;
+    step(OTHER);
+    for (u32 l = l0; l <= l1; l++) {
+        u32 p = lstart(l), e = lend(l);
+        if (out) {
+            k = p < e && at(p) == '\t';
+            if (!k) while (k < (u32)iw && p + k < e && at(p + k) == ' ') k++;
+            if (k) change(p, k, "", 0);
+        } else if (e > p) change(p, 0, tabs ? "\t" : "        ", tabs ? 1 : (u32)iw);
+    }
+    want = -1;
+    if (had) {
+        anchor = lstart(l0);
+        cur = l1 + 1 < nlines() ? lstart(l1 + 1) : len();
+    } else {
+        sel = 0;                    // may be on but empty, the anchor would go stale
+        if (out) cur = cur > lstart(l0) + k ? cur - k : lstart(l0);
+    }
+}
+
+static void tab(void) {
+    u32 a, b;
+    if (selrange(&a, &b) && lineof(a) != lineof(b)) { indent(0); return; }
+    u32 w = (u32)iw - colat(lineof(a), a) % (u32)iw;
+    put(tabs ? "\t" : "        ", tabs ? 1 : w, TYPE);
+}
+
+static void backspace(void) {
+    u32 a = lstart(lineof(cur)), k = 0;
+    while (k < cur - a && at(a + k) == ' ') k++;
+    if (!tabs && k && k == cur - a && k % (u32)iw == 0) rub(cur - (u32)iw, cur, BACK);
+    else rub(prevc(cur), cur, BACK);
+}
+
+static void copy(int cut) {
+    u32 a, b;
+    clipline = !selrange(&a, &b);
+    if (clipline) {
+        u32 l = lineof(cur);
+        a = lstart(l);
+        b = l + 1 < nlines() ? lstart(l + 1) : len();
+        if (a == b) return;
+    }
+    set_clip(a, b);
+    if (cut) replace(a, b, "", 0, OTHER);
+}
+
+static void paste(void) {
+    u32 a, b;
+    get_clip();
+    if (!clip.n) return;
+    if (!selrange(&a, &b) && clipline) {
+        u32 c = cur;
+        if ((uint64_t)len() + clip.n > MAXLEN) return;
+        a = lstart(lineof(cur));
+        step(OTHER);
+        change(a, 0, clip.p, (u32)clip.n);
+        cur = c + (u32)clip.n;
+        sel = 0;
+        want = -1;
+    } else put(clip.p, (u32)clip.n, OTHER);
+}
+
+static void mouse(void) {
+    static long long last;
+    static u32 lastp;
+    static int clicks, down;
+    u32 l = top + (u32)(my > 0 ? my - 1 : 0), n = nlines();
+    if (mb & 64) {
+        if (mb & 1) top = top + 3 < n ? top + 3 : n - 1; else top = top > 3 ? top - 3 : 0;
+        return;
+    }
+    if (mup) { down = 0; return; }
+    if ((mb & 3) != 0 || (!(mb & 32) && my > rows)) return;
+    long x = (long)mx - 1 - gw + (long)left;
+    u32 p = l < n ? offat(l, x > 0 ? (u32)x : 0) : len();
+    want = -1;
+    if (mb & 32) {
+        if (!down) return;
+        follow = 1;
+        if (p != cur) { if (!sel) { anchor = cur; sel = 1; } cur = p; }
+        if (my >= rows && top + 1 < n) top++;
+        else if (my <= 1 && top) top--;
+        return;
+    }
+    long long t = now_ms();
+    clicks = t - last < 400 && p == lastp ? clicks % 3 + 1 : 1;
+    last = t;
+    lastp = p;
+    down = 1;
+    cur = anchor = p;
+    sel = 0;
+    if (clicks == 2) {
+        while (anchor && isw(at(anchor - 1))) anchor--;
+        while (cur < len() && isw(at(cur))) cur++;
+        sel = 1;
+    } else if (clicks == 3) {
+        l = lineof(p);
+        anchor = lstart(l);
+        cur = l + 1 < n ? lstart(l + 1) : len();
+        sel = 1;
+    }
+}
+
+static void goto_line(u32 l) {
+    if (l < 1) l = 1;
+    if (l > nlines()) l = nlines();
+    go(lstart(l - 1), 0);
+}
+
+static int leave(void) {
+    if (!modified()) return 1;
+    int r = ask("Änderungen speichern? (j)a  (n)ein  (Esc) zurück");
+    return r == 'n' || (r == 'j' && save());
+}
+
+static int handle(int k) {          // 0: quit
+    int m = k & (SHIFT | ALT | CTRL), b = k & ~(SHIFT | ALT | CTRL);
+    u32 l = lineof(cur), x, y;
+    if (k == K_NONE) return 1;
+    msg[0] = 0;
+    follow = b != K_MOUSE;
+    if (m & ALT) return 1;
+    switch (b) {
+    case K_TEXT: put(kt, kn, TYPE); break;
+    case K_PASTE: put(kt, fix_newlines(kt, kn), OTHER); break;
+    case K_MOUSE: mouse(); break;
+    case K_ESC: sel = 0; break;
+    case K_UP: vert(-1, k); break;
+    case K_DOWN: vert(1, k); break;
+    case K_PGUP: top = top > (u32)rows ? top - (u32)rows + 1 : 0; vert(-(rows - 1), k); break;
+    case K_PGDN: if (top + (u32)rows < nlines()) top += (u32)rows - 1; vert(rows - 1, k); break;
+    case K_LEFT:
+        if (selrange(&x, &y) && !(m & SHIFT)) go(x, 0); else go(m & CTRL ? wordl(cur) : prevc(cur), k);
+        break;
+    case K_RIGHT:
+        if (selrange(&x, &y) && !(m & SHIFT)) go(y, 0); else go(m & CTRL ? wordr(cur) : nextc(cur), k);
+        break;
+    case K_HOME:
+        x = lstart(l);
+        if (m & CTRL) { go(0, k); break; }
+        for (y = x; y < lend(l) && issp(at(y)); ) y++;
+        go(cur == y ? x : y, k);
+        break;
+    case K_END: go(m & CTRL ? len() : lend(l), k); break;
+    case K_DEL: rub(cur, m & CTRL ? wordr(cur) : nextc(cur), FWD); break;
+    case 0x7f: backspace(); break;
+    case C('h'): rub(wordl(cur), cur, BACK); break;
+    case '\r': case '\n': newline(); break;
+    case '\t': tab(); break;
+    case K_BTAB: indent(1); break;
+    case C('s'): save(); break;
+    case C('q'): return !leave();
+    case C('z'): if (!undo()) say("Nichts mehr rückgängig zu machen"); break;
+    case C('y'): if (!redo()) say("Nichts zu wiederholen"); break;
+    case C('c'): copy(0); break;
+    case C('x'): copy(1); break;
+    case C('v'): paste(); break;
+    case C('a'): anchor = 0; cur = len(); sel = 1; follow = 0; break;
+    case C('f'): search(); break;
+    case K_F3:
+        if (!query.n) search();
+        else if (m & SHIFT) hit(find(selrange(&x, &y) ? x : cur, -1));
+        else hit(find(cur, 1));
+        break;
+    case C('g'): {
+        str s = { 0 };
+        if (prompt("Zeile: ", &s) && s.n) { sadd(&s, "", 1); goto_line((u32)strtoul(s.p, NULL, 10)); }
+        free(s.p);
+        break;
+    }
+    case K_F1: say("^A Alles  ^C/^X/^V ohne Auswahl: Zeile  ^Y Wiederholen  ^G Zeile  F3 Weitersuchen  Tab/Shift+Tab Einrücken"); break;
+    }
+    return 1;
+}
+
+#ifndef CANO_TEST
+#ifndef VERSION
+#define VERSION "dev"
+#endif
+
+int main(int argc, char **argv) {
+    static const char usage[] = "cano [+ZEILE] [DATEI | DATEI:ZEILE]\n", version[] = "cano " VERSION "\n";
+    u32 line = 0;
+    int i = 1;
+    if (i < argc && (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help"))) return wall(1, usage, sizeof usage - 1) != 0;
+    if (i < argc && !strcmp(argv[i], "--version")) return wall(1, version, sizeof version - 1) != 0;
+    if (i < argc && argv[i][0] == '+') line = (u32)strtoul(argv[i++] + 1, NULL, 10);
+    if (i < argc && !strcmp(argv[i], "--")) i++;
+    if (argc - i > 1) { wall(2, usage, sizeof usage - 1); return 2; }
+    if (i < argc) {
+        name = argv[i];
+        char *c = strrchr(name, ':'), *e;
+        if (c && c > name && access(name, F_OK)) {
+            unsigned long v = strtoul(c + 1, &e, 10);
+            *c = 0;
+            if (c[1] && !*e && !access(name, F_OK)) line = (u32)v; else *c = ':';
+        }
+    }
+    setlocale(LC_CTYPE, "C.UTF-8");  // wcwidth, whatever LANG says
+    load();
+    term_init();
+    title();
+    if (line) goto_line(line);
+    while (handle(key())) ;
+    restore();
+    return 0;
+}
+#endif
