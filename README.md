@@ -67,7 +67,7 @@ cano +120 file      # or file:120
 
 ## Speed
 
-Measured on an i5-4258U, 50x160 terminal, static binary (124 KB), against nano 9.4 with syntax
+Measured on an i5-4258U, 50x160 terminal, static binary (165 KB), against nano 9.4 with syntax
 files; medians:
 
 | | cano | nano |

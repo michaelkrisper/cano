@@ -1182,6 +1182,7 @@ static int selrange(u32 *a, u32 *b) {
 
 static void set_attr(int a) {
     if (a >= 100) sputs(&row, a == 100 ? "\033[0;7m" : "\033[0;31;7m");
+    else if (a < 8) fmt(&row, "\033[0;%sm", sgr[a]);
     else fmt(&row, "\033[0;%s%s%s%sm", a & BOLD ? "1;" : "", a & ITALIC ? "3;" : "", a & LINK ? "4;" : "", sgr[a & 7]);
 }
 
