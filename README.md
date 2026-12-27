@@ -52,15 +52,16 @@ cano +120 file      # or file:120
 
 ## Speed
 
-Measured on an i5-4258U, 50x160 terminal, dynamically linked, against nano 9.4 with syntax
-files:
+Measured on an i5-4258U, 50x160 terminal, static binary (124 KB), against nano 9.4 with syntax
+files; medians:
 
 | | cano | nano |
 | --- | --- | --- |
-| start, 64 KB C file | 2.7 ms | 24 ms |
-| memory of its own (PSS) | 0.4 MB | 5.0 MB |
-| CPU per key | 0.11 ms | 0.59 ms |
-| CPU to open 100 MB | 46 ms | 755 ms |
+| start to first screen, 64 KB C file | 0.5 ms | 11 ms |
+| memory of its own (PSS) | 0.3 MB | 5.0 MB |
+| CPU per typed character | 0.04 ms | 0.54 ms |
+| CPU to scroll by one line | 0.03 ms | 0.83 ms |
+| CPU to open 100 MB | 51 ms | 700 ms |
 
 ## Relatives
 
