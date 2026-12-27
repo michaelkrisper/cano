@@ -100,7 +100,7 @@ class Term:
         else: raise AssertionError((q, a, f))
         assert 0 <= s.y < s.rows and 0 <= s.x <= s.cols, (a, f)
     def settle(s):                  # silent and waiting for input, not for the disk or the CPU
-        while s.pump(.12) or open(f'/proc/{s.pid}/stat').read().rsplit(')')[1].split()[0] != 'S' or s.pump(.01): pass
+        while s.pump(.12) or s.alive and open(f'/proc/{s.pid}/stat').read().rsplit(')')[1].split()[0] != 'S' or s.pump(.01): pass
     def send(s, b):
         if isinstance(b, str): b = b.encode()
         while b:
@@ -332,7 +332,7 @@ def fuzz():
                 for y in range(t.rows): eq((y, a[1][y]), (y, b[1][y]), f'seed {seed} step {i} inverse, {a[0][y]}')
                 eq(a[2:], b[2:], f'seed {seed} step {i} cursor')
             assert t.alive, f'seed {seed} step {i} died, status {os.waitpid(t.pid, 0)[1]}'
-        t.keys('\r'); t.settle(); t.keys(QUIT); t.settle(); t.keys('n'); c = t.code(); eq(c, 0, f'seed {seed}')
+        t.settle(); t.keys('\r'); t.settle(); t.keys(QUIT); t.settle(); t.keys('n'); c = t.code(); eq(c, 0, f'seed {seed}')
 
 only = sys.argv[2:]
 bad = 0
