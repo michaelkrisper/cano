@@ -60,8 +60,8 @@ cano +120 file      # or file:120
   are left out (needs git). Definitions are recognized by the look of the line, not by a parser.
 - Markdown shows bold, italic and underlined links. A link to a heading jumps there, one to
   another text file opens it on top (^Q leads back), everything else goes to `xdg-open`.
-- Lines that are too long are wrapped between words. That is only on the screen, the file stays as
-  it is. Arrow up and down move by one row, Home and End go to the ends of the whole line.
+- Lines that are too long are wrapped between words and go on with the same indentation. That is only
+  on the screen, the file stays as it is. Arrow up and down move by one row, Home and End go to the ends of the whole line.
 - The map at the right edge shows the shape of the file in its colours, four lines per row. The marked
   part is what the screen shows; click or drag to go somewhere else, the cursor stays where it is. The map
   needs a window that leaves 80 columns for the text, and a font with Braille.

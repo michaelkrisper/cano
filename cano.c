@@ -365,49 +365,62 @@ static u32 colat(u32 l, u32 p) {
     return col;
 }
 
-struct vrow { u32 l, k, a, e, c0, c1; };     // screen row k of line l: its bytes a..e, columns c0..c1
+struct vrow { u32 l, k, a, e, c0, c1, in; };     // screen row k of line l: its bytes a..e, columns c0 + in..c1, c0 is at the left edge
 static int wrap = 1;                // break lines that are too long
 static u32 tw = 1;                  // columns of text on the screen
 
-// End of the screen row that starts at s[i]: behind the last blank that fits, else inside the word.
-// The last column is left to a blank or the cursor. *col: column there, only set if the line goes on.
-static u32 rowend(const char *s, u32 n, u32 i, u32 *col) {
-    u32 a = i, c = *col, room = tw > 1 ? tw - 1 : 1, end = c + room, brk = 0, bcol = 0;
-    if (!wrap) return n;
+// Finds the end of a screen row, e and c1: behind the last blank that fits, else inside the word.
+// Blanks in front do not count, the last column is left to a blank or the cursor. c1 is only set if the line goes on.
+static void rowend(const char *s, u32 n, struct vrow *v) {
+    u32 i = v->a, c = v->c0 + v->in, end = v->c0 + (tw > 1 ? tw - 1 : 1), room = end - c, brk = 0, bcol = 0;
+    v->e = n;
+    if (!wrap) return;
     u32 k = n - i <= room ? n - i : room + 1;
     u8 ctl = 0, high = 0;
     for (u32 x = 0; x < k; x++) { u8 b = (u8)s[i + x]; ctl |= b < 0x20 || b == 0x7f; high |= b; }
-    if (!ctl && n - i <= room) return n;        // no character has more columns than bytes
+    if (!ctl && n - i <= room) return;          // no character has more columns than bytes
     if (!ctl && !((high | (i + k < n ? (u8)s[i + k] : 0)) & 0x80)) {
-        const char *q = memrchr(s + i, ' ', k);
-        k = q ? (u32)(q - s) + 1 - i : room;
-        *col = c + k;
-        return i + k;
+        u32 b = 0;
+        while (b < k && s[i + b] == ' ') b++;
+        const char *q = memrchr(s + i + b, ' ', k - b);
+        if (q) k = (u32)(q - s) + 1 - i; else if (b < k) k = room;
+        v->e = i + k;
+        v->c1 = c + k;
+        return;
     }
-    while (i < n) {
+    for (int text = 0; i < n; ) {
         u32 c2 = c, j = adv(s, n, i, &c2);
         int blank = s[i] == ' ' || s[i] == '\t';
-        if (i > a && (blank ? c : c2) > end) {
-            *col = brk ? bcol : c;
-            return brk ? brk : i;
+        if (i > v->a && (blank ? c : c2) > end) {
+            v->e = brk ? brk : i;
+            v->c1 = brk ? bcol : c;
+            return;
         }
         i = j;
         c = c2;
-        if (blank) { brk = i; bcol = c; }
+        text |= !blank;
+        if (blank && text) { brk = i; bcol = c; }
     }
-    return n;
+}
+
+static void next_row(const char *s, u32 n, struct vrow *v) {    // the line goes on, as far in as it began, but half a row at most
+    if (!v->k++) {
+        u32 max = (tw - 1) / 2;
+        for (u32 i = 0; i < n && v->in < max && (s[i] == ' ' || s[i] == '\t'); i++) v->in += s[i] == ' ' ? 1 : TABW - v->in % TABW;
+        if (v->in > max) v->in = max;
+    }
+    v->a = v->e;
+    v->c0 = v->c1 - v->in;
+    rowend(s, n, v);
 }
 
 static struct vrow row_at(u32 l, u32 k, u32 p) {    // row k of line l or the one with p, whichever comes first, or the last one
     struct vrow r = { .l = l };
     u32 a = lstart(l), n = lend(l) - a;
     if (!wrap) { r.e = n; return r; }
-    for (const char *s = span(a, a + n); ; r.k++) {
-        r.e = rowend(s, n, r.a, &r.c1);
-        if (r.e == n || r.k == k || p - a < r.e) return r;
-        r.a = r.e;
-        r.c0 = r.c1;
-    }
+    const char *s = span(a, a + n);
+    for (rowend(s, n, &r); r.e < n && r.k != k && p - a >= r.e; ) next_row(s, n, &r);
+    return r;
 }
 
 static int move_rows(u32 *l, u32 *k, long d) {      // 0: the text ends before that
@@ -434,7 +447,7 @@ static u32 apart(u32 l, u32 k, u32 l2, u32 k2, u32 max) {   // rows from one dow
 
 static u32 offat(u32 l, u32 k, u32 x) {     // what is in column x of a screen row
     struct vrow r = row_at(l, k, UINT32_MAX);
-    u32 a = lstart(l), n = lend(l) - a, c = r.c0, i = r.a;
+    u32 a = lstart(l), n = lend(l) - a, c = r.c0 + r.in, i = r.a;
     const char *s = span(a, a + n);
     while (i < r.e) {
         u32 c2 = c, j = adv(s, n, i, &c2);
@@ -1276,8 +1289,9 @@ static void set_attr(int a) {
 }
 
 static void draw_text(const char *s, u32 n, const struct vrow *v, const u8 *c, u32 sa, u32 sb) {    // c: colours or NULL, sa..sb: selected
-    u32 i = v->a, col = v->c0, from = col + left, end = from + (u32)(cols - gw - mapw);
+    u32 i = v->a, col = v->c0 + v->in, from = v->c0 + left, end = from + (u32)(cols - gw - mapw);
     int attr = 0;
+    for (u32 x = 0; x < v->in; x++) sputs(&row, " ");
     while (i < v->e && col < end) {
         int w, odd = 0;
         u32 j = i;
@@ -1539,7 +1553,7 @@ static void draw(void) {
             ln = lend(l) - a;
             s = span(a, a + ln);
         }
-        for (;; v.k++) {
+        for (;;) {
             if (l == cl && v.k == cv.k) cy = r;
             if (!stay || shown[r].l != l || shown[r].k != v.k || shown[r].st != st) {
                 shown[r].l = l; shown[r].k = v.k; shown[r].st = st;
@@ -1552,9 +1566,7 @@ static void draw(void) {
                 flush_row((int)r);
             }
             if (++r == R || v.e == ln) break;
-            v.a = v.e;
-            v.c0 = v.c1;
-            v.e = rowend(s, ln, v.a, &v.c1);
+            next_row(s, ln, &v);
         }
     }
     if (mapw) draw_map(n);

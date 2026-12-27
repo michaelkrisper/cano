@@ -371,6 +371,10 @@ def wrapping():
     t.keys(BS, SL, SL); eq(t.selected(), 'n '); t.keys(W); assert 'not wrapped' in t.status(), t.status(); eq(t.text()[1], '  2 ' + 'x' * 36)
     t.keys(W); eq(t.text()[1], '    eight nine ten eleven twelve'); t.keys(CEND, QUIT, 'n'); eq(t.code(), 0)
     put(line); t = Term([F], cols=40); t.keys(END, *' and more', ' ' * 9); eq((t.y, t.x), (2, 4 + 13)); t.keys(SAVE, QUIT); eq(t.code(), 0); eq(get(), (line + ' and more' + ' ' * 9).encode())
+    put('    ' + line + '\n\t' + 'x' * 40 + '\n' + ' ' * 30 + line[:13] + '\n'); t = Term([F], cols=40)       # as far in as the line began, half a row at most
+    eq(t.text()[:6], ['  1     one two three four five six', '        seven eight nine ten eleven', '        twelve', '  2     ' + 'x' * 31, '        ' + 'x' * 9, '  3 ' + ' ' * 30 + 'one'])
+    eq(t.text()[6:8], [' ' * 21 + 'two three', '  4']); t.keys(DOWN); eq((t.y, t.x), (1, 8)); t.keys(SR, SR, SR, SR, SR, SR); eq(t.selected(), 'seven ')
+    t.keys(m(0, 5, 3), m(0, 5, 3, 'm'), 'X'); eq(t.text()[2], '        Xtwelve'); t.keys(DOWN, UP, UP); eq((t.y, t.x), (1, 9)); t.keys(CEND, QUIT, 'n'); eq(t.code(), 0)
     put('ab ' * 400 + '\n' + 'z\n' * 3); t = Term([F], rows=8, cols=40); page = lambda: [l[4:] for l in t.text()[:-1]]      # one line, longer than the screen
     t.keys(*[DOWN] * 9); eq((t.y, page()), (6, ['ab ' * 11 + 'ab'] * 7)); assert t.text()[0].startswith('    ab') and 'Line 1/' in t.status(), t.text()
     t.keys('\x1b[6~' * 9); eq(t.text()[t.y - 1:t.y + 1], ['  4 z', '  5']); t.keys('\x1b[5~' * 9); eq((t.y, t.text()[0][:6]), (0, '  1 ab'))
