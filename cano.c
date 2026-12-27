@@ -2008,7 +2008,7 @@ static int handle(int k) {          // 0: quit
     case K_TEXT: put(kt, kn, TYPE); break;
     case K_PASTE: put(kt, fix_newlines(kt, kn), OTHER); break;
     case K_MOUSE: mouse(); break;
-    case K_ESC: sel = 0; break;
+    case K_ESC: if (!selrange(&x, &y)) return !leave(); sel = 0; break;
     case K_UP: vert(-1, k); break;
     case K_DOWN: vert(1, k); break;
     case K_PGUP: top = top > (u32)rows ? top - (u32)rows + 1 : 0; vert(-(rows - 1), k); break;

@@ -31,7 +31,8 @@ cano +120 file      # or file:120
 
 | Key | |
 | --- | --- |
-| ^S ^Q | save, quit |
+| ^S | save |
+| ^Q, Esc | quit; Esc drops a selection first |
 | ^C ^X ^V | clipboard of the desktop; without a selection the whole line |
 | ^Z ^Y | undo, redo |
 | ^F | search, again for the next hit, arrow up for the previous one; a capital letter makes it case-sensitive |
