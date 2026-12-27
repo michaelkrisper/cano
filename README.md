@@ -52,7 +52,8 @@ cano +120 file      # or file:120
   Alacritty, WezTerm...), others do not report Shift. ^P works everywhere; the status line shows
   the right one.
 - The search filters while you type: `drwln` finds `draw_line`, `screen width` finds lines with "width" in
-  `screen.c`. Enter opens the hit on top, Esc there leads back. Files that `.gitignore` excludes
+  `screen.c`. The lower half shows the place of the selected hit. Enter or a second click opens it
+  on top, Esc there leads back. Files that `.gitignore` excludes
   are left out (needs git). Definitions are recognized by the look of the line, not by a parser.
 - Markdown shows bold, italic and underlined links. A link to a heading jumps there, one to
   another text file opens it on top (^Q leads back), everything else goes to `xdg-open`.

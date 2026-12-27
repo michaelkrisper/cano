@@ -3,17 +3,17 @@ name: Release
 # Bundles everything merged since the last release: tags main with the next
 # minor or major version and publishes a GitHub release listing the merged
 # pull requests and closed tickets. Patch versions are tagged automatically by
-# CI on every merge and get no release of their own.
-# The static binaries are built from the new tag, tested and attached to
-# the release.
+# CI on every merge; CI then starts this workflow on the new tag.
+# The static binaries are built from the tag, tested and attached to the
+# release. It stays a draft until then, so releases/latest always has them.
 
 on:
   workflow_dispatch:
     inputs:
       bump:
-        description: Version part to increase
+        description: Version part to increase (patch is for CI)
         type: choice
-        options: [minor, major]
+        options: [minor, major, patch]
         default: minor
 
 permissions:
@@ -23,7 +23,7 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: release
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -31,12 +31,20 @@ jobs:
     name: Release
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
     outputs:
-      version: ${{ steps.release.outputs.version }}
+      version: ${{ steps.patch.outputs.version || steps.release.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      - id: patch
+        if: inputs.bump == 'patch'
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "$GITHUB_REF_NAME" --generate-notes
+          echo "version=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
       - id: release
+        if: inputs.bump != 'patch'
         run: python3 .github/scripts/release.py release "$BUMP"
         env:
           BUMP: ${{ inputs.bump }}
@@ -45,6 +53,11 @@ jobs:
           # Workflows to start on main afterwards, e.g. a deploy that stamps the
           # version into the app. Empty: none.
           DISPATCH: ""
+      - if: inputs.bump != 'patch'
+        run: gh release edit "$VERSION" --draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.release.outputs.version }}
 
   binaries:
     name: Binary (${{ matrix.arch }})
@@ -72,4 +85,20 @@ jobs:
       - run: gh release upload "$VERSION" "$ASSET" "$ASSET.sha256" --clobber
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.release.outputs.version }}
+
+  publish:
+    name: Publish
+    needs: [release, binaries]
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    steps:
+      # A newer version may have been tagged meanwhile, that one stays the latest.
+      - run: |
+          newest=$(gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/v" -q '.[].ref' | sort -V | tail -1)
+          latest=false
+          if [ "$newest" = "refs/tags/$VERSION" ]; then latest=true; fi
+          gh release edit "$VERSION" --draft=false --latest=$latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.release.outputs.version }}

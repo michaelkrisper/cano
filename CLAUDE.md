@@ -22,7 +22,8 @@ python3 tests/e2e.py ./cano typing     # single test; SEED=N repeats a fuzz run
 - Keys arrive in two encodings: the classic one and CSI u (`kitty_key()`), where releases and Shift
   alone are reported too. `kitty_keys` in `tests/e2e.py` repeats the key tests with the second one.
 - `^P` or a double Shift (`go_to()`): `go_work()` reads and searches the files in 12 ms slices from `key()`, everything
-  is freed afterwards. `line_syms()` guesses definitions per line; check changes against real code
+  is freed afterwards. `draw_preview()` borrows the highlighter (`set_lang()`) for the file of the
+  selected hit and gives it back. `line_syms()` guesses definitions per line; check changes against real code
   in several languages.
 - A colour byte of the highlighter is a colour plus `LINK`, `BOLD`, `ITALIC`. Links and
   `^P` start a second cano on top (`nested()`), so a process still holds one file.
@@ -42,7 +43,7 @@ python3 tests/e2e.py ./cano typing     # single test; SEED=N repeats a fuzz run
 - Every change starts with a GitHub issue. Branch `<issue>-<slug>` from `main`,
   open a PR with `Closes #<issue>`. Never push to `main` directly.
 - PRs auto-merge (squash) once CI and the "Linked ticket" check pass; drafts are not merged.
-- Versions exist only as git tags `vX.Y.Z`. Every merge to `main` tags the next patch;
-  never edit version numbers in files. Minor/major releases: Actions -> Release,
-  which also attaches the static binaries.
+- Versions exist only as git tags `vX.Y.Z`. Every merge to `main` tags the next patch and
+  releases it; never edit version numbers in files. Minor/major releases: Actions -> Release.
+  All releases carry the static binaries.
 - Details: CONTRIBUTING.md.

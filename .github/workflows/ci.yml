@@ -38,13 +38,15 @@ jobs:
       # the release binary is built the same way
       - run: make static && python3 tests/e2e.py ./cano
 
-  # Tags every tested commit on main with the next patch version (vX.Y.Z).
+  # Tags every tested commit on main with the next patch version (vX.Y.Z) and
+  # starts its release.
   version:
     name: Version tag
     needs: [lint, test]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
     permissions:
+      actions: write
       contents: write
     concurrency:
       group: version-tag
@@ -59,3 +61,8 @@ jobs:
         run: python3 .github/scripts/release.py tag
         env:
           GH_TOKEN: ${{ github.token }}
+      - if: steps.tag.outputs.version
+        run: gh release view "$VERSION" >/dev/null 2>&1 || gh workflow run release.yml --ref "$VERSION" -f bump=patch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.tag.outputs.version }}
