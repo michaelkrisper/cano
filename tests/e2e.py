@@ -93,8 +93,8 @@ class Term:
         elif f == 't': pass
         else: raise AssertionError((q, a, f))
         assert 0 <= s.y < s.rows and 0 <= s.x <= s.cols, (a, f)
-    def settle(s):
-        while s.pump(.12): pass
+    def settle(s):                  # silent and waiting for input, not for the disk or the CPU
+        while s.pump(.12) or open(f'/proc/{s.pid}/stat').read().rsplit(')')[1].split()[0] != 'S' or s.pump(.01): pass
     def send(s, b):
         if isinstance(b, str): b = b.encode()
         while b:
@@ -229,7 +229,7 @@ def file_attributes():
 @test
 def outside_change():
     put('a\n'); t = Term([F]); t.keys('x'); put('anders\n'); t.keys(SAVE); assert 'another program' in t.status(), t.status()
-    t.keys('n'); eq(get(), b'anders\n'); t.keys(SAVE, 'y'); eq(get(), b'xa\n'); t.keys(QUIT); eq(t.code(), 0)
+    t.keys('n'); eq(get(), b'anders\n'); t.keys(SAVE, 'y'); t.wait(lambda: 'Saved' in t.status()); eq(get(), b'xa\n'); t.keys(QUIT); eq(t.code(), 0)
 @test
 def quitting():
     edit('a\n', 'x', end=(QUIT, 'n'), want='a\n')
@@ -290,7 +290,7 @@ def fuzz():
                 for y in range(t.rows): eq((y, a[1][y]), (y, b[1][y]), f'seed {seed} step {i} inverse, {a[0][y]}')
                 eq(a[2:], b[2:], f'seed {seed} step {i} cursor')
             assert t.alive, f'seed {seed} step {i} died, status {os.waitpid(t.pid, 0)[1]}'
-        t.keys(ESC, ESC); t.keys(QUIT); t.keys('n'); c = t.code(); eq(c, 0, f'seed {seed}')
+        t.keys(ESC, ESC); t.settle(); t.keys(QUIT); t.settle(); t.keys('n'); c = t.code(); eq(c, 0, f'seed {seed}')
 
 only = sys.argv[2:]
 bad = 0
