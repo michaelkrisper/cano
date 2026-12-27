@@ -1,5 +1,6 @@
-"""Drives the editor in a pty with a minimal terminal behind it. Usage: e2e.py BINARY"""
-import base64, fcntl, os, pty, random, re, select, shutil, signal, struct, subprocess, sys, tempfile, termios, time, unicodedata
+"""Drives the editor in a pty with a minimal terminal behind it. Usage: e2e.py BINARY [TEST...]
+Most of the time is spent waiting for the screen, so many tests run at once. JOBS=1: one after another."""
+import base64, fcntl, multiprocessing, os, pty, random, re, select, shutil, signal, struct, subprocess, sys, tempfile, termios, time, traceback, unicodedata
 
 BIN = os.path.abspath(sys.argv[1])
 NAME = os.path.basename(BIN).split('-')[0]
@@ -40,9 +41,8 @@ class Term:
             os.environ.update({'TERM': 'foot', 'LANG': LOCALE, 'ASAN_OPTIONS': 'detect_leaks=0:log_path=/tmp/cano-asan', **(env or {})})
             os.execv(BIN, [BIN] + args)
         fcntl.ioctl(s.fd, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
-        s.wait(lambda: '\x00ready' in s.flags(), 5)
+        s.wait(lambda: s.inv[-1][0], 20)       # the status line
     def blank(s): s.scr, s.inv, s.att = ([[e] * s.cols for _ in range(s.rows)] for e in (' ', False, ''))
-    def flags(s): return '\x00ready' if any('Line' in l or ':' in l for l in s.text()[-1:]) else ''
     def text(s): return [re.sub('[ \u2800-\u28ff]+$', '', ''.join(c for c in r if c is not None)) for r in s.scr]      # without the map
     def map(s): return [''.join(r[-10:]) for r in s.scr[:-1]], [i for i, a in enumerate(s.att[:-1]) if 'b' in a[-1]]    # and the rows that are marked in it
     def status(s): return s.text()[-1]
@@ -149,16 +149,15 @@ class Term:
     def styled(s, k):               # pieces of text with this attribute
         return ''.join(c or '' if k in a else '\n' for r, v in zip(s.scr[:-1], s.att[:-1]) for c, a in [*zip(r, v), ('', '')]).split('\n')
 
-D = tempfile.mkdtemp(prefix='cano-e2e-')
-F = os.path.join(D, 'f.txt')
-def put(b, p=F):
-    with open(p, 'wb') as f: f.write(b if isinstance(b, bytes) else b.encode())
-def get(p=F):
-    with open(p, 'rb') as f: return f.read()
+D = F = ''                      # folder of the running test and a file in it, see run()
+def put(b, p=None):
+    with open(p or F, 'wb') as f: f.write(b if isinstance(b, bytes) else b.encode())
+def get(p=None):
+    with open(p or F, 'rb') as f: return f.read()
 def eq(a, b, what=''):
     if a != b: raise AssertionError(f'{what}\n  got  {a!r:.600}\n  want {b!r:.600}')
-def edit(src, *ks, want=None, f=F, end=(SAVE, QUIT), **kw):
-    put(src, f); t = Term([f], **kw); t.keys(*ks, *end)
+def edit(src, *ks, want=None, f=None, end=(SAVE, QUIT), **kw):
+    f = f or F; put(src, f); t = Term([f], **kw); t.keys(*ks, *end)
     eq(t.code(), 0, 'exit code'); 
     if want is not None: eq(get(f), want if isinstance(want, bytes) else want.encode(), 'file')
     return t
@@ -335,11 +334,11 @@ def go_to():
     t = Term([], cwd=d); t.keys(P, 'screen\r'); t.wait(lambda: 'screen.c' in t.status()); t.keys(ESC); eq(t.code(), 0)     # nothing to come back to
     t, r = find('draw', rows=6); t.keys(DOWN * 9, '\x1b[5~', '\x1b[<64;5;1M', '\x1b[<0;5;2M', '\x1b[<0;5;2m'); assert 'Go to: ' in t.status(), t.status(); t.keys('\x1b[<0;5;2M', '\x1b[<0;5;2m'); t.wait(lambda: 'Line' in t.status()); assert 'Go to' not in t.status() or '^P' in t.status(); t.keys(ESC, ESC, ESC); eq(t.code(), 0)
 @test
-def kitty_keys():
+def kitty_keys(f=None):         # the tests of the keys once more, then what is new
     global KITTY
     KITTY = True
     try:
-        for f in typing, deleting, undo_redo, clipboard, indenting, searching, quitting, mouse, links: f()
+        if f: f(); return
         put('x\n'); t = Term([F], cwd=D, cols=140); t.wait(lambda: '⇧⇧ Go to' in t.status()); assert '⇧⇧ Go to' in t.status(), t.status()
         down, up = '\x1b[57441;2u', '\x1b[57441;1:3u'
         t.send(down + up); t.pump(.7); t.send(down + up); t.pump(.1); assert 'Go to:' not in t.status()      # too slow
@@ -350,6 +349,7 @@ def kitty_keys():
         t.keys(UNDO); eq(t.text()[0], '  1 x'); n = t.bytes; t.send('\x1b[97;1:3u' * 5); t.pump(.1); eq(t.bytes, n)       # releases draw nothing
         t.send('\x1b[1079::122;5u\x1b[57420u'); t.pump(.1); assert 'Line 2/' in t.status(), t.status(); t.keys(QUIT); eq(t.code(), 0)
     finally: KITTY = False
+kitty_keys.args = [None, typing, deleting, undo_redo, clipboard, indenting, searching, quitting, mouse, links]
 @test
 def display():
     put('\ta\x01\xe4b\n'.encode('latin1') + 'wide 漢字 x\n'.encode() + b'0123456789' * 20 + b'\n'); t = Term([F], cols=40); t.keys(ctrl('w'))
@@ -403,44 +403,53 @@ def small_updates():
     put(''.join(f'int x{i} = {i}; /* k */\n' for i in range(100)), F + '.c'); t = Term([F + '.c'], rows=50, cols=120)
     n = t.bytes; t.keys('a'); assert t.bytes - n < 600, t.bytes - n; t.keys(QUIT, 'n'); eq(t.code(), 0)
 @test
-def fuzz():
+def fuzz(seed):
     global KITTY
     ks = [UP, DOWN, RIGHT, LEFT, HOME, END, SR, SL, SD, SEND, CR, CL, CHOME, CEND, DEL, BTAB, UNDO, REDO, COPY, CUT, PASTE, ALL, BS,
           '\r', '\r', '\t', '\x08', '\x1b[5~', '\x1b[6~', '\x1b[5;2~', '\x1b[1;2A', 'a', 'b ', '"', "'", '/*', '*/', 'ä', '漢', '👍🏽', '👨‍👩‍👧', '#', '(', 'int x = 1;',
           FIND + 'a\r', FIND + FIND + '\r', FIND + 'zz' + ESC, ctrl('w'), ctrl('n'), 'long words and more ' * 5, ctrl('p') + 'a' + DOWN + ESC, '*', '**', '_', '[t](u)', 'http://a.b/c ', '\x1b[<65;5;5M', '\x1b[<64;5;5M', '\x1b[200~x\r\n  y\x1b[201~', SAVE, '\x1b[1;3A', '\x1b[99;99;99z', '\x1bOq']
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    for seed, ext in enumerate(['.c', '.py', '.rs', '.sh', '.md', '.html', '.yml', '.js', '.txt', '.toml', '.css', '.mk']):
-        if os.environ.get('SEED', str(seed)) != str(seed): continue
-        r = random.Random(seed); p = F + ext; KITTY = seed % 2 == 1
-        put(open(__file__, 'rb').read()[:3000] if seed % 3 else 'a\n\tb "c\n/* d\n', p)
-        t = Term([p], rows=r.randint(3, 20), cols=r.randint(8, 150), cwd=D)
-        for i in range(60):
-            for _ in range(6):
-                x, y = r.randint(1, t.cols), r.randint(1, t.rows)
-                k = r.choice(ks) if r.random() < .9 else f'\x1b[<{r.choice([0, 32])};{x};{y}M'
-                t.send(kitty(k.encode()) if KITTY else k)
-            t.pump(.03)
-            if i % 10 == 0:         # incremental drawing must equal a full redraw
-                t.settle(); a = ([list(q) for q in t.scr], [list(q) for q in t.inv], t.shown and (t.y, t.x), [list(q) for q in t.att])
-                os.kill(t.pid, signal.SIGWINCH); t.settle(); b = (t.scr, t.inv, t.shown and (t.y, t.x), t.att)
-                for l, m in zip(a[0], b[0]): eq(l, m, f'seed {seed} step {i}')
-                for y in range(t.rows): eq((y, a[1][y]), (y, b[1][y]), f'seed {seed} step {i} inverse, {a[0][y]}')
-                eq(a[2:], b[2:], f'seed {seed} step {i} cursor')
-            assert t.alive, f'seed {seed} step {i} died, status {os.waitpid(t.pid, 0)[1]}'
-        for _ in range(30):         # out of prompts and of files opened on top
-            t.settle(); t.keys(ESC); t.settle()
-            if not t.alive: break
-            t.keys('n')
-        eq(t.code(), 0, f'seed {seed}')
-    KITTY = False
+    r = random.Random(seed); p = F + EXTS[seed]; KITTY = seed % 2 == 1
+    put(open(__file__, 'rb').read()[:3000] if seed % 3 else 'a\n\tb "c\n/* d\n', p)
+    t = Term([p], rows=r.randint(3, 20), cols=r.randint(8, 150), cwd=D)
+    for i in range(60):
+        for _ in range(6):
+            x, y = r.randint(1, t.cols), r.randint(1, t.rows)
+            k = r.choice(ks) if r.random() < .9 else f'\x1b[<{r.choice([0, 32])};{x};{y}M'
+            t.send(kitty(k.encode()) if KITTY else k)
+        t.pump(.03)
+        if i % 10 == 0:         # incremental drawing must equal a full redraw
+            t.settle(); a = ([list(q) for q in t.scr], [list(q) for q in t.inv], t.shown and (t.y, t.x), [list(q) for q in t.att])
+            os.kill(t.pid, signal.SIGWINCH); t.settle(); b = (t.scr, t.inv, t.shown and (t.y, t.x), t.att)
+            for l, m in zip(a[0], b[0]): eq(l, m, f'seed {seed} step {i}')
+            for y in range(t.rows): eq((y, a[1][y]), (y, b[1][y]), f'seed {seed} step {i} inverse, {a[0][y]}')
+            eq(a[2:], b[2:], f'seed {seed} step {i} cursor')
+        assert t.alive, f'seed {seed} step {i} died, status {os.waitpid(t.pid, 0)[1]}'
+    for _ in range(30):         # out of prompts and of files opened on top
+        t.settle(); t.keys(ESC); t.settle()
+        if not t.alive: break
+        t.keys('n')
+    eq(t.code(), 0, f'seed {seed}')
+EXTS = ['.c', '.py', '.rs', '.sh', '.md', '.html', '.yml', '.js', '.txt', '.toml', '.css', '.mk']
+fuzz.args = range(len(EXTS))
 
-only = sys.argv[2:]
-bad = 0
-for f in tests:
-    if only and f.__name__ not in only: continue
-    t0 = time.time()
-    try: f(); print(f'{f.__name__}: ok ({time.time() - t0:.1f} s)')
-    except AssertionError as e: bad += 1; print(f'{f.__name__}: FAILED line {e.__traceback__.tb_next.tb_lineno if e.__traceback__.tb_next else "?"}: {e}')
-shutil.rmtree(D)
-print('e2e:', 'ok' if not bad else f'{bad} failed')
-sys.exit(bool(bad))
+def run(job):
+    global D, F
+    f, a = job
+    what = f.__name__ + (f' {getattr(a, "__name__", a)}' if a is not None else '')
+    D = tempfile.mkdtemp(prefix='cano-e2e-'); F = os.path.join(D, 'f.txt')
+    t0 = time.time(); bad = ''
+    try: f() if a is None else f(a)
+    except AssertionError as e: bad = f'FAILED line {[x.lineno for x in traceback.extract_tb(e.__traceback__) if x.name != "eq"][-1]}: {e}'
+    finally: shutil.rmtree(D)
+    print(f'{what}: {bad or "ok"} ({time.time() - t0:.1f} s)', flush=True)
+    return bool(bad)
+
+if __name__ == '__main__':
+    only, seed = sys.argv[2:], os.environ.get('SEED')
+    jobs = [(f, a) for f in tests if not only or f.__name__ in only for a in getattr(f, 'args', [None]) if f is not fuzz or seed in (None, str(a))]
+    jobs.sort(key=lambda j: j[0] not in (go_to, searching) and searching not in j)      # the longest ones first
+    with multiprocessing.get_context('fork').Pool(int(os.environ.get('JOBS', 4 * os.cpu_count())), maxtasksperchild=1) as p:
+        bad = sum(p.imap_unordered(run, jobs))
+    print('e2e:', 'ok' if not bad else f'{bad} failed')
+    sys.exit(bool(bad))
