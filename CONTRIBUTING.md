@@ -16,12 +16,14 @@
 
 - Versions follow [Semantic Versioning](https://semver.org) and exist only as
   git tags (`vMAJOR.MINOR.PATCH`).
-- CI tags every merge to `main` with the next patch version.
-- A release bundles the changes since the previous one: run
+- CI tags every merge to `main` with the next patch version and publishes it as a
+  GitHub release.
+- A minor or major release bundles the changes since the previous one: run
   _Actions → Release → Run workflow_ and pick `minor` or `major`. It tags
   `main` and publishes a GitHub release listing the merged pull requests and
-  closed tickets. The static binaries are built from the new tag and attached
-  to the release.
+  closed tickets.
+- The static binaries are built from the tag and attached to every release; it
+  stays a draft until they are.
 
 ## Development
 

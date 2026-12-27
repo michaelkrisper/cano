@@ -307,7 +307,7 @@ def go_to():
     put('# Read me\nHow to draw lines with the Painter.\n', d + '/README.md'); put(b'draw_line\0', d + '/x.bin')
     put('ignored.txt\n', d + '/.gitignore'); put('draw_line here\n', d + '/ignored.txt'); put('draw_line\n', d + '/node_modules/m.js')
     def find(q, **kw):
-        t = Term(['README.md'], cwd=d, cols=100, **kw); t.keys(P, q); t.wait(lambda: '...' not in t.status()); return t, [l.strip() for l in t.text()[:-1] if l]
+        t = Term(['README.md'], cwd=d, cols=100, **{'rows': 40, **kw}); t.keys(P, q); t.wait(lambda: '...' not in t.status()); return t, [l.strip() for l in t.text()[:19] if l]
     def close(t): t.keys(ESC); assert t.text()[0].startswith('  1 # Read'), t.text(); t.keys(ESC); eq(t.code(), 0)
     for git in False, True:
         if git: subprocess.run(['git', 'init', '-q', d], check=True)
@@ -319,13 +319,19 @@ def go_to():
         for q, w in ('Painter', 'class Painter:  src/deep/paint.py:2'), ('ROWS', '#define ROWS 5  src/screen.c:7'), ('top', 'int top;  src/screen.c:1'), ('color', 'color = "red"  src/deep/paint.py:4'):
             t, r = find(q); eq(r[0], w); eq(sum(x == w for x in r), 1); close(t)
         t, r = find('zzz'); eq(r, []); t.keys('\r'); assert 'Go to: zzz' in t.status(); close(t)
+    t, r = find('drwln'); eq(t.text()[19:23], [' src/screen.c', '  1 int top;', '  2 static u32 draw_line(u32 l) {', '  3     u32 width = 3;']); eq(t.selected().split()[-1], 'draw_line')
+    t.keys(DOWN); eq(t.text()[19:22], [' src/deep/paint.py', '  1 import os', '  2 class Painter:']); eq(t.selected().split()[-1], 'draw_lines')
+    t.keys(DEL, BS * 5, 'x.bin'); eq(t.text()[19:21], [' x.bin', '']); t.keys(BS * 5, 'zzz'); eq(''.join(t.text()[:-1]), ''); t.keys(ESC); assert t.text()[0].startswith('  1 # Read'), t.text(); t.keys(ESC); eq(t.code(), 0)
+    put('```\n' + '*a*\n' * 30 + '*b* needle\n```\n*c* zebra\n' + 'x' * 300 + ' far\n', d + '/m.md')
+    t, r = find('needle'); assert '*b* needle' in '\n'.join(t.text()[20:]); eq([x for x in t.styled('3') if x], ['*c*'])     # *b* is still inside the code block
+    t.keys(BS * 6, 'zebra'); eq([x for x in t.styled('3') if x], ['*c*']); t.keys(BS * 5, ' far'); assert any(x.endswith(' far') for x in t.text()[20:-1]); t.keys(ESC, ESC); eq(t.code(), 0); os.remove(d + '/m.md')
     t, r = find('drwln'); t.keys(DOWN); assert t.selected().strip().startswith('def draw_lines'), t.selected()
     t.keys('\r'); t.wait(lambda: 'paint.py' in t.status()); assert 'Line 3/' in t.status(), t.status()
     t.keys(P, 'paint'); t.keys(P); t.keys(P, 'readme\r'); t.wait(lambda: 'README.md' in t.status()); t.keys(ESC); t.wait(lambda: 'paint.py' in t.status()); t.keys(ESC); t.wait(lambda: 'README.md' in t.status())
     t.keys('new words\r', P, 'words'); t.wait(lambda: '...' not in t.status()); assert 'new words  ' in t.text()[0] and t.text()[0].endswith('README.md:1'), t.text()[0]     # unsaved text
     t.keys(BS * 5 + 'how\r'); assert 'Line 3/' in t.status(), t.status(); t.keys(ESC, 'n'); eq(t.code(), 0)
     t = Term([], cwd=d); t.keys(P, 'screen\r'); t.wait(lambda: 'screen.c' in t.status()); t.keys(ESC); eq(t.code(), 0)     # nothing to come back to
-    t, r = find('draw', rows=6); t.keys(DOWN * 9, '\x1b[5~', '\x1b[<64;5;1M', '\x1b[<0;5;2M', '\x1b[<0;5;2m'); t.wait(lambda: 'Line' in t.status()); assert 'Go to' not in t.status() or '^P' in t.status(); t.keys(ESC, ESC, ESC); eq(t.code(), 0)
+    t, r = find('draw', rows=6); t.keys(DOWN * 9, '\x1b[5~', '\x1b[<64;5;1M', '\x1b[<0;5;2M', '\x1b[<0;5;2m'); assert 'Go to: ' in t.status(), t.status(); t.keys('\x1b[<0;5;2M', '\x1b[<0;5;2m'); t.wait(lambda: 'Line' in t.status()); assert 'Go to' not in t.status() or '^P' in t.status(); t.keys(ESC, ESC, ESC); eq(t.code(), 0)
 @test
 def kitty_keys():
     global KITTY
