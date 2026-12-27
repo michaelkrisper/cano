@@ -100,7 +100,7 @@ class Term:
         else: raise AssertionError((q, a, f))
         assert 0 <= s.y < s.rows and 0 <= s.x <= s.cols, (a, f)
     def settle(s):                  # silent and waiting for input, not for the disk or the CPU
-        while s.pump(.12) or open(f'/proc/{s.pid}/stat').read().rsplit(')')[1].split()[0] != 'S' or s.pump(.01): pass
+        while s.pump(.12) or s.alive and open(f'/proc/{s.pid}/stat').read().rsplit(')')[1].split()[0] != 'S' or s.pump(.01): pass
     def send(s, b):
         if isinstance(b, str): b = b.encode()
         while b:
@@ -243,6 +243,9 @@ def quitting():
     edit('a\n', 'x', end=(QUIT, 'n'), want='a\n')
     edit('a\n', 'x', end=(QUIT, 'y'), want='xa\n')
     edit('a\n', 'x', QUIT, ESC, 'y', end=(QUIT, 'y'), want='xya\n')
+    edit('a\n', end=(ESC,), want='a\n')
+    edit('a\n', 'x', ESC, ESC, 'y', end=(ESC, 'y'), want='xya\n')
+    edit('ab\n', SR, ESC, 'x', end=(SAVE, ESC), want='axb\n')
 @test
 def mouse():
     m = lambda b, x, y, u='M': f'\x1b[<{b};{x};{y}{u}'
@@ -307,7 +310,7 @@ def small_updates():
     n = t.bytes; t.keys('a'); assert t.bytes - n < 600, t.bytes - n; t.keys(QUIT, 'n'); eq(t.code(), 0)
 @test
 def fuzz():
-    ks = [UP, DOWN, RIGHT, LEFT, HOME, END, SR, SL, SD, SEND, CR, CL, CHOME, CEND, DEL, BTAB, UNDO, REDO, COPY, CUT, PASTE, ALL, BS, ESC,
+    ks = [UP, DOWN, RIGHT, LEFT, HOME, END, SR, SL, SD, SEND, CR, CL, CHOME, CEND, DEL, BTAB, UNDO, REDO, COPY, CUT, PASTE, ALL, BS,
           '\r', '\r', '\t', '\x08', '\x1b[5~', '\x1b[6~', '\x1b[5;2~', '\x1b[1;2A', 'a', 'b ', '"', "'", '/*', '*/', 'ä', '漢', '👍🏽', '👨‍👩‍👧', '#', '(', 'int x = 1;',
           FIND + 'a\r', FIND + FIND + '\r', FIND + 'zz' + ESC, '*', '**', '_', '[t](u)', 'http://a.b/c ', '\x1b[<65;5;5M', '\x1b[<64;5;5M', '\x1b[200~x\r\n  y\x1b[201~', SAVE, '\x1b[1;3A', '\x1b[99;99;99z', '\x1bOq']
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -321,7 +324,6 @@ def fuzz():
                 x, y = r.randint(1, t.cols), r.randint(1, t.rows)
                 k = r.choice(ks) if r.random() < .9 else f'\x1b[<{r.choice([0, 32])};{x};{y}M'
                 t.send(k)
-                if k == ESC: t.pump(.05)
             t.pump(.03)
             if i % 10 == 0:         # incremental drawing must equal a full redraw
                 t.settle(); a = ([list(q) for q in t.scr], [list(q) for q in t.inv], t.shown and (t.y, t.x), [list(q) for q in t.att])
@@ -330,7 +332,7 @@ def fuzz():
                 for y in range(t.rows): eq((y, a[1][y]), (y, b[1][y]), f'seed {seed} step {i} inverse, {a[0][y]}')
                 eq(a[2:], b[2:], f'seed {seed} step {i} cursor')
             assert t.alive, f'seed {seed} step {i} died, status {os.waitpid(t.pid, 0)[1]}'
-        t.keys(ESC, ESC); t.settle(); t.keys(QUIT); t.settle(); t.keys('n'); c = t.code(); eq(c, 0, f'seed {seed}')
+        t.settle(); t.keys('\r'); t.settle(); t.keys(QUIT); t.settle(); t.keys('n'); c = t.code(); eq(c, 0, f'seed {seed}')
 
 only = sys.argv[2:]
 bad = 0
