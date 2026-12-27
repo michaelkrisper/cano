@@ -290,7 +290,7 @@ def fuzz():
                 for y in range(t.rows): eq((y, a[1][y]), (y, b[1][y]), f'seed {seed} step {i} inverse, {a[0][y]}')
                 eq(a[2:], b[2:], f'seed {seed} step {i} cursor')
             assert t.alive, f'seed {seed} step {i} died, status {os.waitpid(t.pid, 0)[1]}'
-        t.keys(ESC, ESC); t.keys(QUIT); t.keys('n'); c = t.code(); eq(c, 0, f'seed {seed}')
+        t.keys(ESC, ESC); t.settle(); t.keys(QUIT); t.settle(); t.keys('n'); c = t.code(); eq(c, 0, f'seed {seed}')
 
 only = sys.argv[2:]
 bad = 0
