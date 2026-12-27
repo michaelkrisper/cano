@@ -19,14 +19,17 @@ python3 tests/e2e.py ./cano typing     # single test; SEED=N repeats a fuzz run
 - `langs[]` is the highlighter table: names, comment and string marks, flags, keywords. The state
   scan and the colour scan must agree on every line; `tests/model.c` checks that and the text
   buffer against a naive model.
-- A colour byte of the highlighter is a colour plus `LINK`, `BOLD`, `ITALIC`. Links to text files
-  start a second cano on top (`nested()`), so a process still holds one file.
+- `^P` (`go_to()`): `go_work()` reads and searches the files in 12 ms slices from `key()`, everything
+  is freed afterwards. `line_syms()` guesses definitions per line; check changes against real code
+  in several languages.
+- A colour byte of the highlighter is a colour plus `LINK`, `BOLD`, `ITALIC`. Links and
+  `^P` start a second cano on top (`nested()`), so a process still holds one file.
 - `tests/e2e.py` runs the binary in a pty behind a minimal terminal. It rejects escape sequences
   that terminal does not know, so new ones have to be added there.
 
 ## Rules
 
-- Keep it small: no replace, multiple files, line wrapping or configuration.
+- Keep it small: no replace, files side by side, line wrapping or configuration.
 - No new dependency, no second source file.
 - Everything is in English, UI included. 4 spaces, `//` comments.
 - A selection must be dropped (`sel = 0`) by every edit that moves text; a stale empty one led to

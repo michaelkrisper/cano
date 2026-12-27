@@ -9,6 +9,10 @@ Shift+arrows and the mouse. With syntax highlighting. One C file, nothing but li
 
 ![cano editing a C file](docs/screenshot.png)
 
+^P goes to every file, definition and line of text in the project:
+
+![the list of hits for "draw"](docs/goto.png)
+
 ## Install
 
 Static binaries for Linux (x86_64 and aarch64) are attached to every
@@ -39,10 +43,14 @@ cano +120 file      # or file:120
 | ^A | select all |
 | Tab, Shift+Tab | indent, unindent (selected lines) |
 | Shift+arrows, mouse | select |
+| ^P | go to everything: files, definitions and text below the folder cano was started in |
 | Ctrl+click, ^O | follow the link (Markdown) |
 
 - Highlights C/C++, Rust, Python, JavaScript/TypeScript, Java, Kotlin, C#, Swift, Go, shell,
   Lua, SQL, HTML/XML, CSS, JSON, YAML, TOML/INI, Markdown, Makefiles, diffs and commit messages.
+- ^P filters while you type: `drwln` finds `draw_line`, `screen width` finds lines with "width" in
+  `screen.c`. Enter opens the hit on top, Esc there leads back. Files that `.gitignore` excludes
+  are left out (needs git). Definitions are recognized by the look of the line, not by a parser.
 - Markdown shows bold, italic and underlined links. A link to a heading jumps there, one to
   another text file opens it on top (^Q leads back), everything else goes to `xdg-open`.
 - Clipboard: OSC 52 in both directions, so the terminal must support it (tested with foot).
