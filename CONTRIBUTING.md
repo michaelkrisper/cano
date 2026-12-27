@@ -36,7 +36,4 @@ make static      # static binary with musl, as attached to the releases
 python3 tests/e2e.py ./cano typing      # a single pty test
 ```
 
-- cano stays small: one file, libc only, no configuration.
-- [rano](https://github.com/michaelkrisper/rano) carries a copy of `tests/e2e.py` and behaves the
-  same; a change in behaviour belongs in both.
-
+cano stays small: one file, libc only, no configuration.

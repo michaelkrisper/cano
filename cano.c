@@ -775,8 +775,8 @@ static void load(void) {
     isnew = fd < 0;
     if (fd >= 0) {
         if (fstat(fd, &disk)) die(name, strerror(errno));
-        if (S_ISDIR(disk.st_mode)) die(name, "ist ein Verzeichnis");
-        if (disk.st_size > MAXLEN) die(name, "Datei zu groß (max. 4 GB)");
+        if (S_ISDIR(disk.st_mode)) die(name, "is a directory");
+        if (disk.st_size > MAXLEN) die(name, "File too big (max. 4 GB)");
         have = gap + (size_t)disk.st_size + 4096;
     }
     buf = grow(NULL, have);
@@ -787,7 +787,7 @@ static void load(void) {
         if (r < 0) die(name, strerror(errno));
         if (!r) break;
         n += (size_t)r;
-        if (n - gap > MAXLEN) die(name, "Datei zu groß (max. 4 GB)");
+        if (n - gap > MAXLEN) die(name, "File too big (max. 4 GB)");
     }
     if (fd >= 0) close(fd);
     gs = 0;
@@ -808,9 +808,9 @@ static void load(void) {
     }
     pick_lang(name ? name : "");
     guess_indent();
-    if (len() && memchr(buf + ge, 0, len() < 8192 ? len() : 8192)) say("Binärdatei");
-    else if (name && !isnew && access(name, W_OK)) say("Schreibgeschützt");
-    else if (name && isnew) say("Neue Datei");
+    if (len() && memchr(buf + ge, 0, len() < 8192 ? len() : 8192)) say("Binary file");
+    else if (name && !isnew && access(name, W_OK)) say("Read-only");
+    else if (name && isnew) say("New file");
 }
 
 static int writeout(int fd) {
@@ -872,9 +872,9 @@ static int save(void) {
     struct stat st;
     if (!name) {
         static str s;
-        if (!prompt("Speichern als: ", &s) || !s.n) return 0;
+        if (!prompt("Save as: ", &s) || !s.n) return 0;
         sadd(&s, "", 1);
-        if (!stat(s.p, &st) && ask("Datei existiert schon. Überschreiben? (j/n)") != 'j') { s.n--; return 0; }
+        if (!stat(s.p, &st) && ask("File exists. Overwrite? (y/n)") != 'y') { s.n--; return 0; }
         name = strdup(s.p);
         pick_lang(name);
         isnew = 1;
@@ -884,19 +884,19 @@ static int save(void) {
     int there = !stat(name, &st) && realpath(name, path), r = 1;
     if (there && !isnew) {
         if (st.st_mtim.tv_sec != disk.st_mtim.tv_sec || st.st_mtim.tv_nsec != disk.st_mtim.tv_nsec || st.st_size != disk.st_size) {
-            if (ask("Datei wurde inzwischen von außen geändert. Überschreiben? (j/n)") != 'j') return 0;
-        } else if (!modified()) { say("Keine Änderungen"); return 1; }
+            if (ask("File was changed by another program. Overwrite? (y/n)") != 'y') return 0;
+        } else if (!modified()) { say("No changes"); return 1; }
     }
     if (isnew && len() && at(len() - 1) != '\n') { step(OTHER); change(len(), 0, "\n", 1); }
     if (there && access(path, W_OK)) r = -1;
     else if (there) r = save_rename(path, &st);
     if (r == 1) r = save_inplace(there ? path : name);
-    if (r) { say("Nicht gespeichert: %s", strerror(errno)); return 0; }
+    if (r) { say("Not saved: %s", strerror(errno)); return 0; }
     stat(name, &disk);
     isnew = 0;
     saved = uidx;
     lastkind = 0;
-    say("Gespeichert, %u Zeilen", nlines() - (len() && at(len() - 1) == '\n'));
+    say("Saved, %u lines", nlines() - (len() && at(len() - 1) == '\n'));
     return 1;
 }
 
@@ -940,7 +940,7 @@ static void on_signal(int s) { if (s == SIGWINCH) resized = 1; else quitsig = s;
 static void on_crash(int s) { rescue(); raise(s); }     // SA_RESETHAND: the second one kills
 
 static void term_init(void) {
-    if (!isatty(0) || !isatty(1) || tcgetattr(0, &tty0)) die("Terminal", "braucht ein Terminal");
+    if (!isatty(0) || !isatty(1) || tcgetattr(0, &tty0)) die("stdin/stdout", "not a terminal");
     struct sigaction sa = { .sa_handler = on_signal };
     sigaction(SIGWINCH, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
@@ -1061,10 +1061,10 @@ static void flush_row(int r) {
 }
 
 static u32 draw_status(u32 cl) {
-    // All of them are always shown. If the line is short, the last labels go first.
+    // All keys are always shown. If the line is short, the last labels go first.
     static const char *const keys[][2] = {
-        { " ^S", " Speichern" }, { " ^Q", " Beenden" }, { " ^F", " Suchen" }, { " ^Z", " Zurück" }, { " ^Y", " Vor" },
-        { " ^A", " Alles" }, { " ^X", " Ausschneiden" }, { " ^C", " Kopieren" }, { " ^V", " Einfügen" },
+        { " ^S", " Save" }, { " ^Q", " Quit" }, { " ^F", " Find" }, { " ^Z", " Undo" }, { " ^Y", " Redo" },
+        { " ^X", " Cut" }, { " ^C", " Copy" }, { " ^V", " Paste" },
     };
     enum { KEYS = sizeof keys / sizeof *keys };
     u32 w = 0, W = (u32)cols, curx = 0;
@@ -1082,10 +1082,10 @@ static u32 draw_status(u32 cl) {
         if (msg[0] && w + width(msg) + 4 < W) { sputs(&row, "   "); w += 3 + putcells(&row, msg, (u32)strlen(msg), W); }
     } else {
         char right[64];
-        const char *nm = name ? name : "[Neu]";
+        const char *nm = name ? name : "[New]";
         u32 n = nlines(), need = 2 + 3 * KEYS, k = 0;
         if (width(nm) > W / 3 && strrchr(nm, '/')) nm = strrchr(nm, '/') + 1;
-        u32 rw = (u32)snprintf(right, sizeof right, "^G Zeile %u/%u ", n, n);     // widest, so that the labels stay put
+        u32 rw = (u32)snprintf(right, sizeof right, "Line %u/%u ", n, n);     // widest, so that the labels stay put
         sputs(&row, " ");
         w = 1 + putcells(&row, nm, (u32)strlen(nm), W > 4 ? W - 4 : 0);
         u32 room = W > w + rw + 3 ? W - w - rw - 3 : 0;
@@ -1099,7 +1099,7 @@ static u32 draw_status(u32 cl) {
             for (u32 i = 0; i < KEYS; i++) { sputs(&row, keys[i][0]); if (i < k) sputs(&row, keys[i][1]); }
             w += need;
         }
-        rw = (u32)snprintf(right, sizeof right, "^G Zeile %u/%u ", cl + 1, n);
+        rw = (u32)snprintf(right, sizeof right, "Line %u/%u ", cl + 1, n);
         if (w + rw + 1 <= W) {
             for (; w + rw < W; w++) sputs(&row, " ");
             w += putcells(&row, right, (u32)strlen(right), rw);
@@ -1356,8 +1356,7 @@ static int ask(const char *q) {
         int k = key();
         if (k == K_ESC || k == C('q') || k == C('c')) r = 27;
         if (k == K_TEXT) r = kt[0] | 32;
-        if (r == 'y') r = 'j';
-        if (r && r != 27 && r != 'j' && r != 'n') r = 0;
+        if (r && r != 27 && r != 'y' && r != 'n') r = 0;
     }
     pr = NULL;
     return r;
@@ -1373,7 +1372,7 @@ static void set_clip(u32 a, u32 b) {
     static const char d[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     clip.n = 0;
     sadd(&clip, span(a, b), b - a);
-    if (clip.n > (32u << 20)) { say("Zu groß für die Zwischenablage, nur hier im Editor kopiert"); osc = 0; return; }
+    if (clip.n > (32u << 20)) { say("Too big for the clipboard, copied inside the editor only"); osc = 0; return; }
     str o = { 0 };
     sputs(&o, "\033]52;c;");
     const u8 *s = (const u8 *)clip.p;
@@ -1493,7 +1492,7 @@ static u32 find(u32 from, int dir) {
 }
 
 static int hit(u32 p) {
-    if (p == UINT32_MAX) { say("Nicht gefunden"); return 0; }
+    if (p == UINT32_MAX) { say("Not found"); return 0; }
     anchor = p;
     cur = p + (u32)query.n;
     sel = 1;
@@ -1513,8 +1512,8 @@ static void search(void) {
         }
     }
     pr = &query;
-    prlabel = "Suchen: ";
-    say("^F Weiter  ↑ Zurück  Enter Fertig  Esc Abbrechen");
+    prlabel = "Find: ";
+    say("^F Next  ↑ Previous  Enter Done  Esc Cancel");
     for (;;) {
         int k = key();
         msg[0] = 0;
@@ -1540,7 +1539,7 @@ static void search(void) {
 
 static void put(const char *s, u32 n, int kind) {
     u32 a, b;
-    if ((uint64_t)len() + n > MAXLEN) { say("Datei zu groß (max. 4 GB)"); return; }
+    if ((uint64_t)len() + n > MAXLEN) { say("File too big (max. 4 GB)"); return; }
     if (selrange(&a, &b)) lastkind = 0;
     else if (kind == TYPE && cur && issp(at(cur - 1)) && !issp(s[0])) lastkind = 0;   // undo word by word
     replace(a, b, s, n, kind);
@@ -1695,8 +1694,8 @@ static void goto_line(u32 l) {
 
 static int leave(void) {
     if (!modified()) return 1;
-    int r = ask("Änderungen speichern? (j)a  (n)ein  (Esc) zurück");
-    return r == 'n' || (r == 'j' && save());
+    int r = ask("Save changes? (y)es  (n)o  (Esc) back");
+    return r == 'n' || (r == 'y' && save());
 }
 
 static int handle(int k) {          // 0: quit
@@ -1736,19 +1735,13 @@ static int handle(int k) {          // 0: quit
     case K_BTAB: indent(1); break;
     case C('s'): save(); break;
     case C('q'): return !leave();
-    case C('z'): if (!undo()) say("Nichts mehr rückgängig zu machen"); break;
-    case C('y'): if (!redo()) say("Nichts zu wiederholen"); break;
+    case C('z'): if (!undo()) say("Nothing to undo"); break;
+    case C('y'): if (!redo()) say("Nothing to redo"); break;
     case C('c'): copy(0); break;
     case C('x'): copy(1); break;
     case C('v'): paste(); break;
     case C('a'): anchor = 0; cur = len(); sel = 1; follow = 0; break;
     case C('f'): search(); break;
-    case C('g'): {
-        str s = { 0 };
-        if (prompt("Zeile: ", &s) && s.n) { sadd(&s, "", 1); goto_line((u32)strtoul(s.p, NULL, 10)); }
-        free(s.p);
-        break;
-    }
     }
     return 1;
 }
@@ -1759,7 +1752,7 @@ static int handle(int k) {          // 0: quit
 #endif
 
 int main(int argc, char **argv) {
-    static const char usage[] = "cano [+ZEILE] [DATEI | DATEI:ZEILE]\n", version[] = "cano " VERSION "\n";
+    static const char usage[] = "cano [+LINE] [FILE | FILE:LINE]\n", version[] = "cano " VERSION "\n";
     u32 line = 0;
     int i = 1;
     if (i < argc && (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help"))) return wall(1, usage, sizeof usage - 1) != 0;
