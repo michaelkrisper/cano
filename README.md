@@ -45,6 +45,8 @@ cano +120 file      # or file:120
 | Shift+arrows, mouse | select |
 | Shift Shift, ^P | go to everything: files, definitions and text below the folder cano was started in |
 | Ctrl+click, ^O | follow the link (Markdown) |
+| ^W | wrap long lines on the screen, or not |
+| ^N | show or hide the map |
 
 - Highlights C/C++, Rust, Python, JavaScript/TypeScript, Java, Kotlin, C#, Swift, Go, shell,
   Lua, SQL, HTML/XML, CSS, JSON, YAML, TOML/INI, Markdown, Makefiles, diffs and commit messages.
@@ -57,6 +59,11 @@ cano +120 file      # or file:120
   are left out (needs git). Definitions are recognized by the look of the line, not by a parser.
 - Markdown shows bold, italic and underlined links. A link to a heading jumps there, one to
   another text file opens it on top (^Q leads back), everything else goes to `xdg-open`.
+- Lines that are too long are wrapped between words. That is only on the screen, the file stays as
+  it is. Arrow up and down move by one row, Home and End go to the ends of the whole line.- The map at the right edge shows the shape of the file in its colours, four lines per row. The marked
+  part is what the screen shows; click or drag to go somewhere else, the cursor stays where it is. The map
+  needs a window that leaves 80 columns for the text, and a font with Braille.
+- Wrapping and the map are on whenever cano starts.
 - Clipboard: OSC 52 in both directions, so the terminal must support it (tested with foot).
   It should also work under sudo and over ssh, which is not tested yet. If the terminal does
   not answer, ^V pastes what was copied in cano.
@@ -64,19 +71,19 @@ cano +120 file      # or file:120
   are written in place. A file changed by someone else meanwhile is not overwritten
   without asking.
 - If the terminal disappears, unsaved text ends up in `<file>.cano-save`.
-- Left out on purpose: replace, several files side by side, line wrapping, configuration.
+- Left out on purpose: replace, several files side by side, configuration.
 
 ## Speed
 
-Measured on an i5-4258U, 50x160 terminal, static binary (165 KB), against nano 9.4 with syntax
+Measured on an i5-4258U, 50x160 terminal, static binary (177 KB), against nano 9.4 with syntax
 files; medians:
 
 | | cano | nano |
 | --- | --- | --- |
 | start to first screen, 64 KB C file | 0.5 ms | 11 ms |
 | memory of its own (PSS) | 0.3 MB | 5.0 MB |
-| CPU per typed character | 0.04 ms | 0.54 ms |
-| CPU to scroll by one line | 0.03 ms | 0.83 ms |
+| CPU per typed character | 0.12 ms | 0.53 ms |
+| CPU to scroll by one line | 0.16 ms | 0.75 ms |
 | CPU to open 100 MB | 51 ms | 700 ms |
 
 ## Relatives

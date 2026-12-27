@@ -6,7 +6,11 @@
 // offsets from the beginning, starts behind it as distances from the end. Typing
 // therefore changes neither half, and only moving the gap costs anything.
 //
-// Screen: each row is built in memory and sent only if its hash changed.
+// Screen: each row is built in memory and sent only if its hash changed. A line that is
+// too long takes several rows (^W). Where they break is worked out when needed, not stored.
+//
+// Map (^N): the file in Braille at the right edge, a dot is a line and 4 columns. The cells
+// are kept until one of their lines changes, scrolling only moves them.
 //
 // Clipboard: OSC 52 in both directions, so the terminal does the work. No helper
 // process, and it also works under sudo and over ssh.
@@ -117,7 +121,7 @@ static char *buf;                   // text = [0,gs) + [ge,bcap)
 static u32 bcap, gs, ge;
 static u32 *lo;                     // line starts, see top
 static u8 *ls;                      // highlighter state at each line start
-static u32 lcap, lgs, lge, hv;
+static u32 lcap, lgs, lge, hv, hold;     // hold: the states behind hv up to here follow from one another
 static u32 d0, d1 = UINT32_MAX;     // lines changed since the last draw
 
 static u32 len(void) { return bcap - (ge - gs); }
@@ -174,7 +178,8 @@ static void lroom(void) {
 
 static void touch(int count) {      // line at the gap; count: number of lines changes
     u32 l = lgs - 1;
-    if (hv > l) hv = l;
+    if (hv > l) { hold = hv; hv = l; } else if (hv < l && hold > l) hold = l;
+    if (count) hold = 0;
     if (d0 > l) d0 = l;
     if (count) d1 = UINT32_MAX; else if (d1 < l) d1 = l;
 }
@@ -360,12 +365,80 @@ static u32 colat(u32 l, u32 p) {
     return col;
 }
 
-static u32 offat(u32 l, u32 col) {
-    u32 a = lstart(l), n = lend(l) - a, c = 0, i = 0;
-    const char *s = span(a, a + n);
+struct vrow { u32 l, k, a, e, c0, c1; };     // screen row k of line l: its bytes a..e, columns c0..c1
+static int wrap = 1;                // break lines that are too long
+static u32 tw = 1;                  // columns of text on the screen
+
+// End of the screen row that starts at s[i]: behind the last blank that fits, else inside the word.
+// The last column is left to a blank or the cursor. *col: column there, only set if the line goes on.
+static u32 rowend(const char *s, u32 n, u32 i, u32 *col) {
+    u32 a = i, c = *col, room = tw > 1 ? tw - 1 : 1, end = c + room, brk = 0, bcol = 0;
+    if (!wrap) return n;
+    u32 k = n - i <= room ? n - i : room + 1;
+    u8 ctl = 0, high = 0;
+    for (u32 x = 0; x < k; x++) { u8 b = (u8)s[i + x]; ctl |= b < 0x20 || b == 0x7f; high |= b; }
+    if (!ctl && n - i <= room) return n;        // no character has more columns than bytes
+    if (!ctl && !((high | (i + k < n ? (u8)s[i + k] : 0)) & 0x80)) {
+        const char *q = memrchr(s + i, ' ', k);
+        k = q ? (u32)(q - s) + 1 - i : room;
+        *col = c + k;
+        return i + k;
+    }
     while (i < n) {
         u32 c2 = c, j = adv(s, n, i, &c2);
-        if (c2 > col) break;
+        int blank = s[i] == ' ' || s[i] == '\t';
+        if (i > a && (blank ? c : c2) > end) {
+            *col = brk ? bcol : c;
+            return brk ? brk : i;
+        }
+        i = j;
+        c = c2;
+        if (blank) { brk = i; bcol = c; }
+    }
+    return n;
+}
+
+static struct vrow row_at(u32 l, u32 k, u32 p) {    // row k of line l or the one with p, whichever comes first, or the last one
+    struct vrow r = { .l = l };
+    u32 a = lstart(l), n = lend(l) - a;
+    if (!wrap) { r.e = n; return r; }
+    for (const char *s = span(a, a + n); ; r.k++) {
+        r.e = rowend(s, n, r.a, &r.c1);
+        if (r.e == n || r.k == k || p - a < r.e) return r;
+        r.a = r.e;
+        r.c0 = r.c1;
+    }
+}
+
+static int move_rows(u32 *l, u32 *k, long d) {      // 0: the text ends before that
+    if (*l >= nlines()) { *l = nlines() - 1; *k = 0; }
+    if (d < 0) {
+        u32 up = (u32)-d;
+        while (up > *k && *l) { up -= *k + 1; *k = row_at(--*l, UINT32_MAX, UINT32_MAX).k; }
+        int ok = up <= *k;
+        *k = ok ? *k - up : 0;
+        return ok;
+    }
+    for (u32 to = *k + (u32)d; ; ++*l) {
+        *k = row_at(*l, to, UINT32_MAX).k;
+        if (*k == to || *l + 1 == nlines()) return *k == to;
+        to -= *k + 1;
+    }
+}
+
+static u32 apart(u32 l, u32 k, u32 l2, u32 k2, u32 max) {   // rows from one down to the other, may stop counting at max
+    u32 d = 0;
+    for (; l < l2 && d < max + k; l++) d += l < nlines() ? row_at(l, max + k, UINT32_MAX).k + 1 : 1;
+    return d + k2 - k;
+}
+
+static u32 offat(u32 l, u32 k, u32 x) {     // what is in column x of a screen row
+    struct vrow r = row_at(l, k, UINT32_MAX);
+    u32 a = lstart(l), n = lend(l) - a, c = r.c0, i = r.a;
+    const char *s = span(a, a + n);
+    while (i < r.e) {
+        u32 c2 = c, j = adv(s, n, i, &c2);
+        if (c2 - r.c0 > x || (j == r.e && j < n)) break;    // its end is the start of the next row
         i = j;
         c = c2;
     }
@@ -547,7 +620,7 @@ static void pick_lang(const char *path) {
     }
     if (!lang && !strncmp(path, "/etc/", 5)) lang = byname(".conf");
     if (len() > HLFILE) lang = NULL;
-    hv = d0 = 0;
+    hv = hold = d0 = 0;
     d1 = UINT32_MAX;
     set_lang(lang);
 }
@@ -848,10 +921,16 @@ static int hl(const char *s, u32 n, int st, u8 *c) {
     return 0;
 }
 
+static void known(u8 st) {          // the state behind line hv; if an edit did not change it, those after it still hold
+    u8 *p = lst(hv + 1);
+    hv = hv < hold && *p == st ? hold : hv + 1;
+    *p = st;
+}
+
 static void states(u32 l) {         // make the state at the start of line l known
-    for (; hv < l; hv++) {
+    while (hv < l) {
         u32 a = lstart(hv), b = lend(hv);
-        *lst(hv + 1) = (u8)hl(span(a, b), b - a, *lst(hv), NULL);
+        known((u8)hl(span(a, b), b - a, *lst(hv), NULL));
     }
 }
 
@@ -931,7 +1010,7 @@ static void index_lines(u32 n) {    // text sits behind the gap, cursor at 0
     lcap = (u32)k;
     ls = grow(ls, k);
     ls[0] = 0;
-    hv = 0;
+    hv = hold = 0;
 }
 
 static void guess_indent(void) {
@@ -1156,10 +1235,15 @@ static void term_init(void) {
 // ---- drawing ---------------------------------------------------------------
 
 static int rows, cols, gw;          // text rows, columns, gutter width
-static u32 top, left;
+static u32 top, topk, left;         // topk: row of the line top that comes first
 static int follow = 1;              // bring the cursor into view on the next draw
 static uint64_t *rowh;
-static u8 *rowst;                   // highlighter state each row was drawn with
+static struct { u32 l, k; u8 st; } *shown;  // what each row was drawn with: line, row of it, highlighter state
+static int map = 1, mapw;           // the map is wanted; its width with the space in front of it, 0: not on the screen
+static u32 maptop, maplast;         // first row of it that is shown, last line of the text on the screen
+static uint64_t *mapd;              // what each row of it was drawn with: line and mark, 0: nothing
+#define MAPW 10
+static struct cells { u32 l, st; u8 dots[MAPW], col[MAPW]; } *cells;    // 4 lines from l on, st: their states
 static str row;
 static str *pr;                     // prompt being typed
 static const char *prlabel;
@@ -1191,14 +1275,14 @@ static void set_attr(int a) {
     else fmt(&row, "\033[0;%s%s%s%sm", a & BOLD ? "1;" : "", a & ITALIC ? "3;" : "", a & LINK ? "4;" : "", sgr[a & 7]);
 }
 
-static void draw_text(const char *s, u32 n, const u8 *c, u32 sa, u32 sb) {      // c: colours or NULL, sa..sb: selected
-    u32 i = 0, col = 0, end = left + (u32)(cols - gw);
+static void draw_text(const char *s, u32 n, const struct vrow *v, const u8 *c, u32 sa, u32 sb) {    // c: colours or NULL, sa..sb: selected
+    u32 i = v->a, col = v->c0, from = col + left, end = from + (u32)(cols - gw - mapw);
     int attr = 0;
-    while (i < n && col < end) {
+    while (i < v->e && col < end) {
         int w, odd = 0;
         u32 j = i;
-        if (col >= left) {          // the usual case: a run of ASCII in one colour
-            u32 stop = n - i < end - col ? n : i + (end - col);
+        if (col >= from) {          // the usual case: a run of ASCII in one colour
+            u32 stop = v->e - i < end - col ? v->e : i + (end - col);
             if (i < sa && sa < stop) stop = sa;
             if (i < sb && sb < stop) stop = sb;
             while (j < stop && s[j] >= 0x20 && s[j] < 0x7f && (j + 1 == n || !(s[j + 1] & 0x80)) && (!c || c[j] == c[i])) j++;
@@ -1214,39 +1298,32 @@ static void draw_text(const char *s, u32 n, const u8 *c, u32 sa, u32 sb) {      
         j = i + 1;
         if (s[i] == '\t') w = TABW - (int)(col % TABW);
         else j = i + clus(s + i, n - i, &w, &odd);
-        if (col + (u32)w > left) {
+        if (col + (u32)w > from) {
             int now = i >= sa && i < sb ? 100 : odd ? 101 : c ? c[i] : DEF;
             if (now != attr) set_attr(attr = now);
-            if (s[i] == '\t' || col < left || col + (u32)w > end) {
-                for (u32 k = col < left ? left : col; k < col + (u32)w && k < end; k++) sadd(&row, " ", 1);
+            if (s[i] == '\t' || col < from || col + (u32)w > end) {
+                for (u32 k = col < from ? from : col; k < col + (u32)w && k < end; k++) sadd(&row, " ", 1);
             } else if (odd) {
                 if (w == 2) sadd(&row, (char[]){ '^', s[i] ^ 0x40 }, 2); else sputs(&row, "\ufffd");
             } else {
                 sadd(&row, s + i, j - i);
                 // Terminals disagree about long sequences: set the column ourselves.
-                if (j - i > 3) fmt(&row, "\033[%uG", (u32)gw + col + (u32)w - left + 1);
+                if (j - i > 3) fmt(&row, "\033[%uG", (u32)gw + col + (u32)w - from + 1);
             }
         }
         i = j;
         col += (u32)w;
     }
-    if (i == n && n >= sa && n < sb && col >= left && col < end) sputs(&row, "\033[0;7m ");
+    if (i == n && n >= sa && n < sb && col >= from && col < end) sputs(&row, "\033[0;7m ");
 }
 
-static void draw_line(u32 l, int here, u32 sa, u32 sb) {
+static const u8 *colours(u32 l, const char *s, u32 n) {
     static u8 *c;
     static u32 ccap;
-    u32 a = lstart(l), n = lend(l) - a;
-    if (gw) fmt(&row, "\033[%sm%*u \033[0m", here ? "0" : "38;5;240", (u32)gw - 1, l + 1);
-    if (lang && n >= ccap) c = grow(c, ccap = n + n / 2 + 256);
-    sb = sb > a ? sb - a : 0;       // selection relative to the line from here on
-    sa = sa > a ? sa - a : 0;
-    const char *s = span(a, a + n);
-    if (lang) {
-        int st = hl(s, n, *lst(l), c);
-        if (hv == l && l + 1 < nlines()) { *lst(l + 1) = (u8)st; hv++; }
-    }
-    draw_text(s, n, lang ? c : NULL, sa, sb);
+    if (n >= ccap) c = grow(c, ccap = n + n / 2 + 256);
+    int st = hl(s, n, *lst(l), c);
+    if (hv == l && l + 1 < nlines()) known((u8)st);
+    return c;
 }
 
 static void flush_row(int r) {
@@ -1260,17 +1337,78 @@ static void flush_row(int r) {
     }
     if (rowh[r] != h) {
         rowh[r] = h;
-        fmt(&out, "\033[%u;1H\033[0m\033[2K", (u32)r + 1);
+        fmt(&out, "\033[%u;1H\033[0m\033[%uX", (u32)r + 1, (u32)(r < rows ? cols - mapw : cols));     // not the map
         sadd(&out, row.p, row.n);
     }
     row.n = 0;
+}
+
+static void set_map(int w) {
+    if (w == mapw) return;
+    mapw = w;
+    d0 = 0;
+    d1 = UINT32_MAX;
+    memset(rowh, 0xff, sizeof *rowh * (size_t)rows);    // 0 would be an empty row
+    memset(mapd, 0, sizeof *mapd * (size_t)rows);
+}
+
+static void map_cells(struct cells *m, u32 n) {
+    static const u8 bit[4][2] = { { 1, 8 }, { 2, 16 }, { 4, 32 }, { 64, 128 } };
+    u32 votes[MAPW][8] = { 0 };     // the most frequent colour wins, plain text counts half
+    u8 c[MAPW * 8 * 8];
+    memset(m->dots, 0, MAPW);
+    memset(m->col, DEF, MAPW);
+    for (u32 y = 0; y < 4 && m->l + y < n; y++) {
+        u32 a = lstart(m->l + y), k = lend(m->l + y) - a, col = 0;
+        if (k > sizeof c) k = sizeof c;         // more than fits
+        const char *s = span(a, a + k);
+        if (lang) hl(s, k, *lst(m->l + y), c);
+        for (u32 i = 0, j; i < k && col < MAPW * 8; i = j) {
+            u32 x = col;
+            j = adv(s, k, i, &col);
+            if (s[i] == ' ' || s[i] == '\t') continue;
+            for (; x < col && x < MAPW * 8; x++) {
+                m->dots[x / 8] |= bit[y][x / 4 % 2];
+                votes[x / 8][lang ? c[i] & 7 : DEF] += lang && c[i] & 7 ? 2 : 1;
+            }
+        }
+    }
+    for (u32 x = 0; x < MAPW; x++) for (u8 i = 0; i < 8; i++) if (votes[x][i] > votes[x][m->col[x]]) m->col[x] = i;
+}
+
+static void draw_map(u32 n) {
+    u32 R = (u32)rows, all = (n + 3) / 4;
+    maptop = all > R ? (u32)((uint64_t)(all - R) * (top < n - R ? top : n - R) / (n - R)) : 0;     // the end comes with the end
+    for (u32 r = 0; r < R; r++) {
+        u32 l = (maptop + r) * 4, st = 0;
+        struct cells *m = &cells[(maptop + r) % R];
+        for (u32 i = 0; lang && i < 4 && l + i < n; i++) { states(l + i); st |= (u32)*lst(l + i) << 8 * i; }
+        int on = l + 3 >= top && l <= maplast, was = -1;
+        uint64_t as = ((uint64_t)l << 1 | (u32)on) + 1;
+        if (m->l != l || m->st != st || (l + 3 >= d0 && l <= d1)) {
+            struct cells old = *m;
+            m->l = l;
+            m->st = st;
+            map_cells(m, n);
+            if (memcmp(&old, m, sizeof old)) mapd[r] = 0;
+        }
+        if (mapd[r] == as) continue;
+        mapd[r] = as;
+        fmt(&out, "\033[%u;%uH\033[0m %s", r + 1, (u32)(cols - mapw) + 1, on ? "\033[48;5;238m" : "");
+        for (u32 x = 0; x < MAPW; x++) {
+            u8 d = m->dots[x], c = m->col[x];
+            if (d && c != was) fmt(&out, "\033[%sm", c == DEF ? on ? "38;5;252" : "38;5;245" : c == COM ? on ? "38;5;246" : "38;5;240" : sgr[c]);
+            if (d) { was = c; sadd(&out, (char[]){ '\xe2', (char)(0xa0 | d >> 6), (char)(0x80 | (d & 63)) }, 3); }
+            else sputs(&out, " ");
+        }
+    }
 }
 
 static u32 draw_status(u32 cl) {
     // All keys are always shown, ^O only on a link. If the line is short, the last labels go first.
     static const char *const keys[][2] = {
         { " ^S", " Save" }, { " ^Q", " Quit" }, { " ^F", " Find" }, { " ^P", " Go to" }, { " ^Z", " Undo" }, { " ^Y", " Redo" },
-        { " ^X", " Cut" }, { " ^C", " Copy" }, { " ^V", " Paste" }, { " ^O", " Open" },
+        { " ^X", " Cut" }, { " ^C", " Copy" }, { " ^V", " Paste" }, { " ^W", " Wrap" }, { " ^N", " Map" }, { " ^O", " Open" },
     };
     enum { KEYS = sizeof keys / sizeof *keys };
     u32 w = 0, W = (u32)cols, curx = 0;
@@ -1325,7 +1463,7 @@ static int listing;                 // ^P: hits instead of the text
 static void draw_hits(void);
 
 static void draw(void) {
-    static u32 ptop, pleft, pcl;        // as drawn last time
+    static u32 ptop, ptopk, pleft, pcl;     // as drawn last time
     static int pgw, pmarked;
     int all = resized;
     if (resized) {
@@ -1335,58 +1473,101 @@ static void draw(void) {
         rows = ws.ws_row > 1 ? ws.ws_row - 1 : 1;
         cols = ws.ws_col;
         rowh = grow(rowh, sizeof *rowh * (size_t)(rows + 1));
-        rowst = grow(rowst, (size_t)rows);
+        shown = grow(shown, sizeof *shown * (size_t)rows);
+        mapd = grow(mapd, sizeof *mapd * (size_t)rows);
+        cells = grow(cells, sizeof *cells * (size_t)rows);
         d0 = 0;
         d1 = UINT32_MAX;
         memset(rowh, 0, sizeof *rowh * (size_t)(rows + 1));
+        memset(mapd, 0, sizeof *mapd * (size_t)rows);
         sputs(&out, "\033[2J");
     }
-    if (listing) { draw_hits(); return; }
+    if (listing) { set_map(0); draw_hits(); return; }
     u32 n = nlines(), cl = lineof(cur), cc = colat(cl, cur), sa, sb;
     gw = 4;
     for (u32 v = n; v >= 1000; v /= 10) gw++;
     if (cols < 30) gw = 0;
-    u32 W = (u32)(cols - gw), R = (u32)rows;
+    set_map(map && !console && cols >= gw + MAPW + 1 + 80 ? MAPW + 1 : 0);      // 80 columns stay for the text
+    u32 W = tw = (u32)(cols - gw - mapw), R = (u32)rows;
+    struct vrow cv = row_at(cl, UINT32_MAX, cur);
+    topk = top < n ? row_at(top, topk, UINT32_MAX).k : 0;      // the line may have become shorter
+    if (wrap) left = 0;
     if (follow) {
-        if (cl < top || cl >= top + R) {
-            int near = cl + 2 >= top && cl < top + R + 2;
-            top = near ? (cl < top ? cl : cl - R + 1) : cl > R / 2 ? cl - R / 2 : 0;
+        int above = cl < top || (cl == top && cv.k < topk);
+        u32 d = above ? apart(cl, cv.k, top, topk, R) : apart(top, topk, cl, cv.k, R + 2);
+        if (above || d >= R) {
+            int near = above ? d <= 2 : d < R + 2;
+            top = cl;
+            topk = cv.k;
+            move_rows(&top, &topk, !near ? -(long)(R / 2) : above ? 0 : 1 - (long)R);
         }
+    }
+    if (follow && !wrap) {
         if (cc < left) left = cc > W / 4 ? cc - W / 4 : 0;
         if (cc >= left + W) left = cc - W + 1 + W / 4;
         if (left && cc < W) left = 0;
     }
-    if (top >= n) top = n - 1;
+    if (top >= n) { top = n - 1; topk = 0; }
     int marked = selrange(&sa, &sb);
     sputs(&out, "\033[?2026h\033[?25l");
-    u32 by = top > ptop ? top - ptop : ptop - top;
+    int fwd = top > ptop || (top == ptop && topk > ptopk);
+    u32 by = fwd ? apart(ptop, ptopk, top, topk, R) : apart(top, topk, ptop, ptopk, R);
     if (by && by < R && !all && left == pleft && gw == pgw) {       // let the terminal move the rows that stay
-        u32 keep = R - by, from = top > ptop ? by : 0, to = by - from;
+        u32 keep = R - by, from = fwd ? by : 0, to = by - from;
         fmt(&out, "\033[0m\033[1;%ur\033[1;1H\033[%u%s\033[r", R, by, from ? "M" : "L");
         memmove(rowh + to, rowh + from, keep * sizeof *rowh);
-        memmove(rowst + to, rowst + from, keep);
+        memmove(mapd + to, mapd + from, keep * sizeof *mapd);
+        memmove(shown + to, shown + from, keep * sizeof *shown);
         memset(rowh + (from ? keep : 0), 0, by * sizeof *rowh);
-        memset(rowst + (from ? keep : 0), 0xff, by);                // no state, so they are drawn
-        ptop = top;
+        memset(mapd + (from ? keep : 0), 0, by * sizeof *mapd);
+        memset(shown + (from ? keep : 0), 0xff, by * sizeof *shown);        // no line, so they are drawn
     }
-    int same = top == ptop && left == pleft && gw == pgw && !marked && !pmarked;
-    for (int r = 0; r < rows; r++) {
-        u32 l = top + (u32)r;
-        if (lang && l < n) states(l);
-        u8 st = lang && l < n ? *lst(l) : 0;
-        if (same && (l < d0 || l > d1) && l != cl && l != pcl && rowst[r] == st) continue;
-        rowst[r] = st;
-        if (l < n) draw_line(l, l == cl, sa, sb);
-        flush_row(r);
+    int same = left == pleft && gw == pgw && !marked && !pmarked;
+    u32 cy = R;                         // row of the cursor
+    for (u32 l = top, r = 0; r < R; l++) {
+        int stay = same && (l < d0 || l > d1) && l != cl && l != pcl;
+        u32 a = 0, ln = 0;
+        u8 st = 0;
+        const u8 *c = NULL;
+        const char *s = NULL;
+        struct vrow v = { .l = l };
+        if (l < n) {
+            maplast = l;
+            if (lang) { states(l); st = *lst(l); }
+            v = row_at(l, l == top ? topk : 0, UINT32_MAX);
+            a = lstart(l);
+            ln = lend(l) - a;
+            s = span(a, a + ln);
+        }
+        for (;; v.k++) {
+            if (l == cl && v.k == cv.k) cy = r;
+            if (!stay || shown[r].l != l || shown[r].k != v.k || shown[r].st != st) {
+                shown[r].l = l; shown[r].k = v.k; shown[r].st = st;
+                if (l < n) {
+                    if (gw && !v.k) fmt(&row, "\033[%sm%*u \033[0m", l == cl ? "0" : "38;5;240", (u32)gw - 1, l + 1);
+                    else for (int i = 0; i < gw; i++) sputs(&row, " ");
+                    if (lang && !c) c = colours(l, s, ln);
+                    draw_text(s, ln, &v, c, sa > a ? sa - a : 0, sb > a ? sb - a : 0);
+                }
+                flush_row((int)r);
+            }
+            if (++r == R || v.e == ln) break;
+            v.a = v.e;
+            v.c0 = v.c1;
+            v.e = rowend(s, ln, v.a, &v.c1);
+        }
     }
-    ptop = top; pleft = left; pcl = cl; pgw = gw; pmarked = marked;
+    if (mapw) draw_map(n);
+    ptop = top; ptopk = topk; pleft = left; pcl = cl; pgw = gw; pmarked = marked;
     d0 = UINT32_MAX;
     d1 = 0;
     u32 px = draw_status(cl);
     flush_row(rows);
     if (pr) fmt(&out, "\033[0m\033[%u;%uH\033[?25h", R + 1, px);
-    else if (cl >= top && cl < top + R && cc >= left && cc < left + W)
-        fmt(&out, "\033[0m\033[%u;%uH\033[?25h", cl - top + 1, (u32)gw + cc - left + 1);
+    else if (cy < R && cc >= left && (wrap || cc < left + W)) {
+        u32 cx = cc - cv.c0 - left;     // behind a blank in the last column it stays on that
+        fmt(&out, "\033[0m\033[%u;%uH\033[?25h", cy + 1, (u32)gw + (cx < W ? cx : W - 1) + 1);
+    }
     sputs(&out, "\033[?2026l");
     wall(1, out.p, out.n);
     out.n = 0;
@@ -1860,11 +2041,11 @@ static void go(u32 p, int k) {
 }
 
 static void vert(long d, int k) {
-    u32 l = lineof(cur), n = nlines();
-    long w = want >= 0 ? want : (long)colat(l, cur), t = (long)l + d;
-    if (t < 0) go(0, k);
-    else if (t >= (long)n) go(len(), k);
-    else go(offat((u32)t, (u32)w), k);
+    u32 l = lineof(cur);
+    struct vrow r = row_at(l, UINT32_MAX, cur);
+    long w = want >= 0 ? want : (long)(colat(l, cur) - r.c0);
+    if (move_rows(&l, &r.k, d)) go(offat(l, r.k, (u32)w), k);
+    else go(d < 0 ? 0 : len(), k);
     want = w;
 }
 
@@ -1972,7 +2153,7 @@ static void heading(const char *id) {   // the one that GitHub gives this id
             if (c != (u8)*h) break;
             h++;
         }
-        if (p >= e && !*h) { go(lstart(l), 0); top = l; return; }
+        if (p >= e && !*h) { go(lstart(l), 0); top = l; topk = 0; return; }
     }
     say("No heading #%s", id);
 }
@@ -2466,7 +2647,7 @@ static void draw_preview(const struct hit *h, int from) {       // the lines aro
             if (n >= ccap) c = grow(c, ccap = n + n / 2 + 256);
             if (lang) st = hl(p, n, st, c);
             if (gw) fmt(&row, "\033[%sm%*u \033[0m", l == line && h->kind != INNAME ? "0" : "38;5;240", (u32)gw - 1, l);
-            draw_text(p, n, lang ? c : NULL, l == line ? sa : 0, l == line ? sb : 0);
+            draw_text(p, n, &(struct vrow){ .e = n }, lang ? c : NULL, l == line ? sa : 0, l == line ? sb : 0);
             p = q + 1;
         }
         flush_row(from++);
@@ -2553,14 +2734,12 @@ static void go_to(void) {
 static void mouse(void) {
     static long long last;
     static u32 lastp;
-    static int clicks, down;
-    u32 l = top + (u32)(my > 0 ? my - 1 : 0), n = nlines();
-    if (mb & 64) {
-        if (mb & 1) top = top + 3 < n ? top + 3 : n - 1; else top = top > 3 ? top - 3 : 0;
-        return;
-    }
+    static int clicks, down, grab;
+    static u32 grabtop;
+    u32 l = top, k = topk;
+    if (mb & 64) { move_rows(&top, &topk, mb & 1 ? 3 : -3); return; }
     long x = (long)mx - 1 - gw + (long)left;
-    u32 p = l < n ? offat(l, x > 0 ? (u32)x : 0) : len();
+    u32 p = move_rows(&l, &k, my > 0 ? my - 1 : 0) ? offat(l, k, x > 0 ? (u32)x : 0) : len();
     if (mup) {
         char *u = down == 2 ? link_at(p) : NULL;
         down = 0;
@@ -2568,13 +2747,32 @@ static void mouse(void) {
         return;
     }
     if ((mb & 3) != 0 || (!(mb & 32) && my > rows)) return;
+    long n = nlines(), R = rows;
+    if (mb & 32 && down == 3) {     // the marked part of the map stays under the mouse
+        long to = (long)grabtop + (my - grab) * ((n + 3) / 4 > R ? n - R : 4 * (R - R / 4)) / (R - R / 4);
+        top = (u32)(to < 0 ? 0 : to < n ? to : n - 1);
+        topk = 0;
+        return;
+    }
+    if (!(mb & 32) && mapw && mx > cols - mapw) {
+        long to = ((long)maptop + my - 1) * 4;
+        if (to + 3 < (long)top || to > (long)maplast) {
+            top = (u32)(to < n ? to : n - 1);
+            topk = 0;
+            move_rows(&top, &topk, -(R / 2));
+        }
+        grabtop = top;
+        grab = my;
+        down = 3;
+        return;
+    }
     want = -1;
     if (mb & 32) {
         if (down != 1) return;
         follow = 1;
         if (p != cur) { if (!sel) { anchor = cur; sel = 1; } cur = p; }
-        if (my >= rows && top + 1 < n) top++;
-        else if (my <= 1 && top) top--;
+        if (my >= rows) move_rows(&top, &topk, 1);
+        else if (my <= 1) move_rows(&top, &topk, -1);
         return;
     }
     if (mb & 16 && link_at(p)) { down = 2; return; }    // Ctrl: opens when released
@@ -2592,7 +2790,7 @@ static void mouse(void) {
     } else if (clicks == 3) {
         l = lineof(p);
         anchor = lstart(l);
-        cur = l + 1 < n ? lstart(l + 1) : len();
+        cur = l + 1 < nlines() ? lstart(l + 1) : len();
         sel = 1;
     }
 }
@@ -2618,8 +2816,13 @@ static int handle(int k) {          // 0: quit
     case K_ESC: if (!selrange(&x, &y)) return !leave(); sel = 0; break;
     case K_UP: vert(-1, k); break;
     case K_DOWN: vert(1, k); break;
-    case K_PGUP: top = top > (u32)rows ? top - (u32)rows + 1 : 0; vert(-(rows - 1), k); break;
-    case K_PGDN: if (top + (u32)rows < nlines()) top += (u32)rows - 1; vert(rows - 1, k); break;
+    case K_PGUP: move_rows(&top, &topk, 1 - rows); vert(1 - rows, k); break;
+    case K_PGDN:
+        x = top;
+        y = topk;
+        if (move_rows(&x, &y, rows)) move_rows(&top, &topk, rows - 1);
+        vert(rows - 1, k);
+        break;
     case K_LEFT:
         if (selrange(&x, &y) && !(m & SHIFT)) go(x, 0); else go(m & CTRL ? wordl(cur) : prevc(cur), k);
         break;
@@ -2649,6 +2852,18 @@ static int handle(int k) {          // 0: quit
     case C('a'): anchor = 0; cur = len(); sel = 1; follow = 0; break;
     case C('f'): search(); break;
     case C('p'): go_to(); break;
+    case C('w'):
+        wrap = !wrap;
+        want = -1;
+        d0 = 0;
+        d1 = UINT32_MAX;
+        say(wrap ? "Long lines are wrapped" : "Long lines are not wrapped");
+        break;
+    case C('n'):
+        map = !map;
+        want = -1;
+        say(!map ? "Map hidden" : cols < gw + MAPW + 1 + 80 ? "The map needs a wider window" : "Map shown");
+        break;
     case C('o'): if ((u = cur_link())) open_link(u); else say("No link here"); break;
     }
     return 1;
