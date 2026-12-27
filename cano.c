@@ -1060,8 +1060,13 @@ static void flush_row(int r) {
     row.n = 0;
 }
 
-static u32 draw_status(u32 cl, u32 cc) {
-    static const char hint[] = "^S Speichern  ^Q Beenden  ^F Suchen  ^Z Zurück  F1 Mehr";
+static u32 draw_status(u32 cl) {
+    // All of them are always shown. If the line is short, the last labels go first.
+    static const char *const keys[][2] = {
+        { " ^S", " Speichern" }, { " ^Q", " Beenden" }, { " ^F", " Suchen" }, { " ^Z", " Zurück" }, { " ^Y", " Vor" },
+        { " ^A", " Alles" }, { " ^X", " Ausschneiden" }, { " ^C", " Kopieren" }, { " ^V", " Einfügen" },
+    };
+    enum { KEYS = sizeof keys / sizeof *keys };
     u32 w = 0, W = (u32)cols, curx = 0;
     sputs(&row, "\033[0;7m");
     if (pr) {
@@ -1076,18 +1081,25 @@ static u32 draw_status(u32 cl, u32 cc) {
         curx = w + 1;
         if (msg[0] && w + width(msg) + 4 < W) { sputs(&row, "   "); w += 3 + putcells(&row, msg, (u32)strlen(msg), W); }
     } else {
-        char right[96];
-        const char *nm = name ? name : "[Neu]", *mid = msg[0] ? msg : hint;
+        char right[64];
+        const char *nm = name ? name : "[Neu]";
+        u32 n = nlines(), need = 2 + 3 * KEYS, k = 0;
         if (width(nm) > W / 3 && strrchr(nm, '/')) nm = strrchr(nm, '/') + 1;
-        snprintf(right, sizeof right, "Zeile %u/%u  Spalte %u ", cl + 1, nlines(), cc + 1);
-        u32 rw = width(right), mw = width(mid);
+        u32 rw = (u32)snprintf(right, sizeof right, "^G Zeile %u/%u ", n, n);     // widest, so that the labels stay put
         sputs(&row, " ");
         w = 1 + putcells(&row, nm, (u32)strlen(nm), W > 4 ? W - 4 : 0);
+        u32 room = W > w + rw + 3 ? W - w - rw - 3 : 0;
         if (modified()) { sputs(&row, " *"); w += 2; }
-        if (msg[0] || w + mw + rw + 6 <= W) {
+        if (msg[0]) {
             sputs(&row, "   ");
-            w += 3 + putcells(&row, mid, (u32)strlen(mid), W > w + 3 ? W - w - 3 : 0);
+            w += 3 + putcells(&row, msg, (u32)strlen(msg), W > w + 3 ? W - w - 3 : 0);
+        } else if (need <= room) {
+            for (u32 l; k < KEYS && need + (l = width(keys[k][1])) <= room; k++) need += l;
+            sputs(&row, "  ");
+            for (u32 i = 0; i < KEYS; i++) { sputs(&row, keys[i][0]); if (i < k) sputs(&row, keys[i][1]); }
+            w += need;
         }
+        rw = (u32)snprintf(right, sizeof right, "^G Zeile %u/%u ", cl + 1, n);
         if (w + rw + 1 <= W) {
             for (; w + rw < W; w++) sputs(&row, " ");
             w += putcells(&row, right, (u32)strlen(right), rw);
@@ -1144,7 +1156,7 @@ static void draw(void) {
     ptop = top; pleft = left; pcl = cl; pgw = gw; pmarked = marked;
     d0 = UINT32_MAX;
     d1 = 0;
-    u32 px = draw_status(cl, cc);
+    u32 px = draw_status(cl);
     flush_row(rows);
     if (pr) sadd(&out, t, (size_t)snprintf(t, sizeof t, "\033[0m\033[%d;%uH\033[?25h", rows + 1, px));
     else if (cl >= top && cl < top + R && cc >= left && cc < left + W)
@@ -1168,7 +1180,7 @@ static void title(void) {
 
 enum {
     K_NONE = 0x200000, K_MORE, K_TEXT, K_PASTE, K_MOUSE, K_ESC, K_UP, K_DOWN, K_RIGHT, K_LEFT,
-    K_HOME, K_END, K_PGUP, K_PGDN, K_DEL, K_BTAB, K_F1, K_F3,
+    K_HOME, K_END, K_PGUP, K_PGDN, K_DEL, K_BTAB,
     SHIFT = 1 << 24, ALT = 1 << 25, CTRL = 1 << 26,
 };
 #define C(x) ((x) & 31)
@@ -1224,7 +1236,7 @@ static int parse(void) {
         ipos += 3;
         switch (p[2]) {
         case 'A': return K_UP; case 'B': return K_DOWN; case 'C': return K_RIGHT; case 'D': return K_LEFT;
-        case 'H': return K_HOME; case 'F': return K_END; case 'P': return K_F1; case 'R': return K_F3;
+        case 'H': return K_HOME; case 'F': return K_END;
         }
         return K_NONE;
     }
@@ -1236,10 +1248,10 @@ static int parse(void) {
         return K_NONE;
     }
     if (p[1] != '[') { ipos += p[1] == 0x1b ? 1 : 2; return p[1] == 0x1b ? K_ESC : ALT | (u8)p[1]; }
-    if (n > 2 && p[2] == '[') {     // Linux console: F1 = ESC [ [ A
+    if (n > 2 && p[2] == '[') {     // function keys of the Linux console, ESC [ [ A
         if (n < 4) return K_MORE;
         ipos += 4;
-        return p[3] == 'A' ? K_F1 : p[3] == 'C' ? K_F3 : K_NONE;
+        return K_NONE;
     }
     size_t i = 2;
     int v[4] = { 0 }, k = 0, mouse = n > 2 && p[2] == '<';
@@ -1271,8 +1283,6 @@ static int parse(void) {
     case 'D': r = K_LEFT; break;
     case 'H': r = K_HOME; break;
     case 'F': r = K_END; break;
-    case 'P': r = K_F1; break;
-    case 'R': r = K_F3; break;
     case 'Z': return K_BTAB;
     case '~':
         switch (v[0]) {
@@ -1281,8 +1291,6 @@ static int parse(void) {
         case 3: r = K_DEL; break;
         case 5: r = K_PGUP; break;
         case 6: r = K_PGDN; break;
-        case 11: r = K_F1; break;
-        case 13: r = K_F3; break;
         }
     }
     return r == K_NONE ? r : r | (m & 1 ? SHIFT : 0) | (m & 2 ? ALT : 0) | (m & 4 ? CTRL : 0);
@@ -1494,30 +1502,33 @@ static int hit(u32 p) {
 }
 
 static void search(void) {
-    u32 c0 = cur, a0 = anchor, s0 = (u32)sel, a, b;
-    int fresh = 1;
-    if (selrange(&a, &b) && b - a < 200 && !memchr(span(a, b), '\n', b - a)) {
-        query.n = 0;
-        sadd(&query, span(a, b), b - a);
+    u32 cur0 = cur, a0 = anchor, a, b;
+    int s0 = sel, fresh = 1, there = 0;     // there: the selection is a hit
+    if (selrange(&a, &b)) {
+        if (b - a == query.n && find(a, 1) == a) there = hit(find(b, 1));   // ^F on a hit: the next one
+        else if (b - a < 200 && !memchr(span(a, b), '\n', b - a)) {
+            query.n = 0;
+            sadd(&query, span(a, b), b - a);
+            there = hit(a);
+        }
     }
-    c0 = a;
     pr = &query;
     prlabel = "Suchen: ";
-    say("Enter fertig  Pfeile weiter/zurück  Esc abbrechen");
+    say("^F Weiter  ↑ Zurück  Enter Fertig  Esc Abbrechen");
     for (;;) {
         int k = key();
         msg[0] = 0;
         if (k == '\r' || k == '\n') {
-            if (fresh) hit(find(c0, 1));
+            if (fresh && !there) hit(find(a, 1));
             break;
         }
-        if (k == K_ESC || k == C('q') || k == C('c')) { cur = s0 && a0 == a ? b : c0; anchor = a0; sel = (int)s0; break; }
-        if (k == K_DOWN || k == K_F3 || k == C('f')) hit(find(fresh ? c0 : cur, 1));
-        else if (k == K_UP || k == (K_F3 | SHIFT)) hit(find(sel ? anchor : cur, -1));
+        if (k == K_ESC || k == C('q') || k == C('c')) { cur = cur0; anchor = a0; sel = s0; break; }
+        if (k == K_DOWN || k == C('f')) hit(find(fresh && !there ? a : cur, 1));
+        else if (k == K_UP) hit(find(sel ? anchor : cur, -1));
         else {
             if (fresh && (k == K_TEXT || k == K_PASTE || k == 0x7f)) { query.n = 0; if (k == 0x7f) { fresh = 0; continue; } }
             if (!prkey(k)) continue;
-            if (!query.n || !hit(find(c0, 1))) { cur = c0; sel = 0; }
+            if (!query.n || !hit(find(a, 1))) { cur = a; sel = 0; }
         }
         fresh = 0;
         follow = 1;
@@ -1732,18 +1743,12 @@ static int handle(int k) {          // 0: quit
     case C('v'): paste(); break;
     case C('a'): anchor = 0; cur = len(); sel = 1; follow = 0; break;
     case C('f'): search(); break;
-    case K_F3:
-        if (!query.n) search();
-        else if (m & SHIFT) hit(find(selrange(&x, &y) ? x : cur, -1));
-        else hit(find(cur, 1));
-        break;
     case C('g'): {
         str s = { 0 };
         if (prompt("Zeile: ", &s) && s.n) { sadd(&s, "", 1); goto_line((u32)strtoul(s.p, NULL, 10)); }
         free(s.p);
         break;
     }
-    case K_F1: say("^A Alles  ^C/^X/^V ohne Auswahl: Zeile  ^Y Wiederholen  ^G Zeile  F3 Weitersuchen  Tab/Shift+Tab Einrücken"); break;
     }
     return 1;
 }
