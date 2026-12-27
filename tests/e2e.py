@@ -4,6 +4,7 @@ import base64, fcntl, os, pty, random, re, select, shutil, signal, struct, subpr
 BIN = os.path.abspath(sys.argv[1])
 NAME = os.path.basename(BIN).split('-')[0]
 TABS = False                    # may raw tabs reach the terminal?
+KITTY = False                   # does the terminal speak the kitty keyboard protocol?
 LOCALE = 'C'                    # the editor must handle UTF-8 regardless
 UP, DOWN, RIGHT, LEFT, HOME, END = '\x1b[A', '\x1b[B', '\x1b[C', '\x1b[D', '\x1b[H', '\x1b[F'
 SR, SL, SD, SEND = '\x1b[1;2C', '\x1b[1;2D', '\x1b[1;2B', '\x1b[1;2F'
@@ -12,6 +13,17 @@ DEL, BTAB = '\x1b[3~', '\x1b[Z'
 def ctrl(c): return chr(ord(c) & 31)
 SAVE, QUIT, UNDO, REDO, COPY, CUT, PASTE, FIND, ALL = map(ctrl, 'sqzycxvfa')
 BS, ESC = '\x7f', '\x1b'
+
+def kitty(b):                   # the same keys as CSI u, each with its release
+    def one(m):
+        k = m[0].decode()
+        if k == '\x1b[Z': return '\x1b[9;2u\x1b[9;2:3u'
+        if len(k) > 1: return k if '<' in k or '99;' in k or k[1] == 'O' else k + re.sub(r'\[(\d*)(;\d+)?([A-D~HF])$', lambda n: f'[{n[1] or 1}{n[2] or ";1"}:3{n[3]}', k)
+        c, u = {'\r': '13', '\t': '9', '\x7f': '127', '\x1b': '27', '\x08': '127;5'}.get(k), ord(k)
+        if not c: c = f'{u + 96};5' if u < 32 else f'{ord(k.lower())}:{u};2;{u}' if k.isupper() else f'{u};;{u}' if u < 128 else f'0;;{u}'
+        s = ('\x1b[57441;2u', '\x1b[57441;1:3u') if k.isupper() else ('', '')
+        return s[0] + f'\x1b[{c}u' + '\x1b[' + c.split(';')[0] + (';5' if ';5' in c else ';1') + ':3u' + s[1]
+    return b if b.startswith(b'\x1b[200~') else ''.join(one(m) for m in re.finditer(rb'\x1b\[[0-9;<]*[A-Za-z~]|\x1bO.|[\0-\x7f]|[\xc0-\xff][\x80-\xbf]*', b)).encode()
 
 def w(c):
     if unicodedata.category(c) in ('Mn', 'Me', 'Cf'): return 0
@@ -77,6 +89,7 @@ class Term:
         v = [int(x or 0) for x in a.split(';')]
         if q:
             if f in 'hl' and v[0] == 25: s.shown = f == 'h'
+            if q == b'?' and f == 'u' and KITTY: os.write(s.fd, b'\x1b[?31u')
             return
         if f == 'H': s.y, s.x = max(v[0], 1) - 1, (v[1] if len(v) > 1 else 1) - 1
         elif f == 'G': s.x = v[0] - 1
@@ -109,7 +122,7 @@ class Term:
             if b: s.pump(0)
     def keys(s, *ks):
         for k in ks:
-            s.send(k); s.pump(.06)
+            s.send(kitty(k.encode()) if KITTY and k[:2] != '\x1b]' else k); s.pump(.06)
         return s
     def wait(s, cond, t=3):
         e = time.time() + t
@@ -314,6 +327,22 @@ def go_to():
     t = Term([], cwd=d); t.keys(P, 'screen\r'); t.wait(lambda: 'screen.c' in t.status()); t.keys(ESC); eq(t.code(), 0)     # nothing to come back to
     t, r = find('draw', rows=6); t.keys(DOWN * 9, '\x1b[5~', '\x1b[<64;5;1M', '\x1b[<0;5;2M', '\x1b[<0;5;2m'); t.wait(lambda: 'Line' in t.status()); assert 'Go to' not in t.status() or '^P' in t.status(); t.keys(ESC, ESC, ESC); eq(t.code(), 0)
 @test
+def kitty_keys():
+    global KITTY
+    KITTY = True
+    try:
+        for f in typing, deleting, undo_redo, clipboard, indenting, searching, quitting, mouse, links: f()
+        put('x\n'); t = Term([F], cwd=D, cols=140); t.wait(lambda: '⇧⇧ Go to' in t.status()); assert '⇧⇧ Go to' in t.status(), t.status()
+        down, up = '\x1b[57441;2u', '\x1b[57441;1:3u'
+        t.send(down + up); t.pump(.7); t.send(down + up); t.pump(.1); assert 'Go to:' not in t.status()      # too slow
+        t.pump(.6); t.send(down + kitty(b'A').decode() + up + down + up); t.pump(.1); assert 'Go to:' not in t.status()
+        t.send(down + '\x1b[1;2C\x1b[1;2:3C' + up + down + '\x1b[1;2C' + up); t.pump(.1); assert 'Go to:' not in t.status()
+        t.pump(.6); t.send(down + '\x1b[57441;2:2u' + up + down); t.pump(.1); assert 'Go to:' not in t.status()
+        t.send(up); t.pump(.1); assert 'Go to:' in t.status(), t.status(); t.send(down + up + down + up); t.pump(.1); assert 'Go to:' not in t.status()
+        t.keys(UNDO); eq(t.text()[0], '  1 x'); n = t.bytes; t.send('\x1b[97;1:3u' * 5); t.pump(.1); eq(t.bytes, n)       # releases draw nothing
+        t.send('\x1b[1079::122;5u\x1b[57420u'); t.pump(.1); assert 'Line 2/' in t.status(), t.status(); t.keys(QUIT); eq(t.code(), 0)
+    finally: KITTY = False
+@test
 def display():
     put('\ta\x01\xe4b\n'.encode('latin1') + 'wide 漢字 x\n'.encode() + b'0123456789' * 20 + b'\n'); t = Term([F], cols=40)
     s = t.text(); eq(s[0], '  1     a^A\ufffdb'); eq(s[1], '  2 wide 漢字 x'); eq(len(s[2]), 40)
@@ -337,20 +366,21 @@ def small_updates():
     n = t.bytes; t.keys('a'); assert t.bytes - n < 600, t.bytes - n; t.keys(QUIT, 'n'); eq(t.code(), 0)
 @test
 def fuzz():
+    global KITTY
     ks = [UP, DOWN, RIGHT, LEFT, HOME, END, SR, SL, SD, SEND, CR, CL, CHOME, CEND, DEL, BTAB, UNDO, REDO, COPY, CUT, PASTE, ALL, BS,
           '\r', '\r', '\t', '\x08', '\x1b[5~', '\x1b[6~', '\x1b[5;2~', '\x1b[1;2A', 'a', 'b ', '"', "'", '/*', '*/', 'ä', '漢', '👍🏽', '👨‍👩‍👧', '#', '(', 'int x = 1;',
           FIND + 'a\r', FIND + FIND + '\r', FIND + 'zz' + ESC, ctrl('p') + 'a' + DOWN + ESC, '*', '**', '_', '[t](u)', 'http://a.b/c ', '\x1b[<65;5;5M', '\x1b[<64;5;5M', '\x1b[200~x\r\n  y\x1b[201~', SAVE, '\x1b[1;3A', '\x1b[99;99;99z', '\x1bOq']
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     for seed, ext in enumerate(['.c', '.py', '.rs', '.sh', '.md', '.html', '.yml', '.js', '.txt', '.toml', '.css', '.mk']):
         if os.environ.get('SEED', str(seed)) != str(seed): continue
-        r = random.Random(seed); p = F + ext
+        r = random.Random(seed); p = F + ext; KITTY = seed % 2 == 1
         put(open(__file__, 'rb').read()[:3000] if seed % 3 else 'a\n\tb "c\n/* d\n', p)
         t = Term([p], rows=r.randint(3, 20), cols=r.randint(8, 90), cwd=D)
         for i in range(60):
             for _ in range(6):
                 x, y = r.randint(1, t.cols), r.randint(1, t.rows)
                 k = r.choice(ks) if r.random() < .9 else f'\x1b[<{r.choice([0, 32])};{x};{y}M'
-                t.send(k)
+                t.send(kitty(k.encode()) if KITTY else k)
             t.pump(.03)
             if i % 10 == 0:         # incremental drawing must equal a full redraw
                 t.settle(); a = ([list(q) for q in t.scr], [list(q) for q in t.inv], t.shown and (t.y, t.x), [list(q) for q in t.att])
@@ -364,6 +394,7 @@ def fuzz():
             if not t.alive: break
             t.keys('n')
         eq(t.code(), 0, f'seed {seed}')
+    KITTY = False
 
 only = sys.argv[2:]
 bad = 0
