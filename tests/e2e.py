@@ -37,13 +37,14 @@ class Term:
         s.pid, s.fd = pty.fork()
         if s.pid == 0:
             time.sleep(.02); os.chdir(cwd)
-            os.environ.update(TERM='foot', LANG=LOCALE, ASAN_OPTIONS='detect_leaks=0:log_path=/tmp/cano-asan', **(env or {}))
+            os.environ.update({'TERM': 'foot', 'LANG': LOCALE, 'ASAN_OPTIONS': 'detect_leaks=0:log_path=/tmp/cano-asan', **(env or {})})
             os.execv(BIN, [BIN] + args)
         fcntl.ioctl(s.fd, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
         s.wait(lambda: '\x00ready' in s.flags(), 5)
     def blank(s): s.scr, s.inv, s.att = ([[e] * s.cols for _ in range(s.rows)] for e in (' ', False, ''))
     def flags(s): return '\x00ready' if any('Line' in l or ':' in l for l in s.text()[-1:]) else ''
-    def text(s): return [''.join(c for c in r if c is not None).rstrip() for r in s.scr]
+    def text(s): return [re.sub('[ \u2800-\u28ff]+$', '', ''.join(c for c in r if c is not None)) for r in s.scr]      # without the map
+    def map(s): return [''.join(r[-10:]) for r in s.scr[:-1]], [i for i, a in enumerate(s.att[:-1]) if 'b' in a[-1]]    # and the rows that are marked in it
     def status(s): return s.text()[-1]
     def pump(s, t=.05):
         got = False
@@ -93,12 +94,13 @@ class Term:
             return
         if f == 'H': s.y, s.x = max(v[0], 1) - 1, (v[1] if len(v) > 1 else 1) - 1
         elif f == 'G': s.x = v[0] - 1
-        elif f == 'K': s.scr[s.y] = [' '] * s.cols; s.inv[s.y] = [False] * s.cols; s.att[s.y] = [''] * s.cols
+        elif f == 'X':
+            for g, e in (s.scr, ' '), (s.inv, False), (s.att, ''): g[s.y][s.x:s.x + v[0]] = [e] * len(g[s.y][s.x:s.x + v[0]])
         elif f == 'J': s.blank()
         elif f == 'm':
             i = 0
             while i < len(v):
-                if v[i] == 38: i += 3; continue
+                if v[i] in (38, 48): s.sty += 'b' * (v[i] == 48); i += 3; continue
                 if v[i] == 0: s.rev = False; s.sty = ''
                 if v[i] in (1, 3, 4): s.sty += str(v[i])
                 if v[i] == 7: s.rev = True
@@ -131,7 +133,7 @@ class Term:
             if cond(): return True
         return False
     def resize(s, rows, cols):
-        s.rows, s.cols = rows, cols; s.blank()
+        s.rows, s.cols = rows, cols; s.blank(); s.y, s.x = min(s.y, rows - 1), min(s.x, cols - 1)
         fcntl.ioctl(s.fd, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0)); s.pump(.1)
     def code(s, t=5):
         e = time.time() + t
@@ -285,7 +287,7 @@ def links():
     put('[w](https://a.b/?q=1&r=2 "title") [h](#über-uns--more) [s](sub/b%20c.md#two) [i](p.png) [n](nix.md) [j](javascript:x) end\n' + 'x\n' * 40 + '## 🚀Über *uns* – more! ##\n', a)
     put('# One\n[back](../a.md)\n' + 'y\n' * 40 + '# Two\n', os.path.join(D, 'sub/b c.md')); put(b'\x89PNG\0', os.path.join(D, 'p.png'))
     def opened(): time.sleep(.2); r = get(log).decode().split('\n')[:-1]; put('', log); return r
-    put('', log); t = Term([a], rows=10, cols=130, env={'PATH': os.path.join(D, 'bin') + ':/usr/bin:/bin'})
+    put('', log); t = Term([a], rows=10, cols=160, env={'PATH': os.path.join(D, 'bin') + ':/usr/bin:/bin'})
     at = lambda s: t.text()[0].index(s) + 1
     click = lambda x, b=16: t.keys(f'\x1b[<{b};{x};1M', f'\x1b[<{b};{x};1m')
     assert '^O Open' in t.status(), t.status(); t.keys(ctrl('o')); eq(opened(), ['https://a.b/?q=1&r=2'])
@@ -350,18 +352,48 @@ def kitty_keys():
     finally: KITTY = False
 @test
 def display():
-    put('\ta\x01\xe4b\n'.encode('latin1') + 'wide 漢字 x\n'.encode() + b'0123456789' * 20 + b'\n'); t = Term([F], cols=40)
+    put('\ta\x01\xe4b\n'.encode('latin1') + 'wide 漢字 x\n'.encode() + b'0123456789' * 20 + b'\n'); t = Term([F], cols=40); t.keys(ctrl('w'))
     s = t.text(); eq(s[0], '  1     a^A\ufffdb'); eq(s[1], '  2 wide 漢字 x'); eq(len(s[2]), 40)
     t.keys(DOWN, DOWN, END); assert t.text()[2].endswith('9'), t.text()[2]; eq((t.y, t.scr[2][t.x - 1]), (2, '9'))
     t.keys(CHOME, SD); eq(t.selected(), '    a^A\ufffdb '); t.keys(QUIT); eq(t.code(), 0)
-    t = Term([F], rows=2, cols=8); t.keys(DOWN, DOWN, END, 'x', UP, UP); t.resize(2, 1); t.resize(30, 200); assert 'wide' in t.text()[1]; t.keys(QUIT, 'n'); eq(t.code(), 0)
+    for up in (ctrl('w'), UP, UP), (CHOME,):
+        t = Term([F], rows=2, cols=8); t.keys(DOWN, DOWN, END, 'x', *up); t.resize(2, 1); t.resize(30, 200); assert 'wide' in t.text()[1]; t.keys(QUIT, 'n'); eq(t.code(), 0)
+@test
+def wrapping():
+    W = ctrl('w'); m = lambda b, x, y, u='M': f'\x1b[<{b};{x};{y}{u}'
+    line = 'one two three four five six seven eight nine ten eleven twelve'      # 40 columns, 36 of them for text
+    put(line + '\n' + 'x' * 80 + '\nend\n'); t = Term([F], cols=40)
+    eq(t.text()[:7], ['  1 one two three four five six seven', '    eight nine ten eleven twelve', '  2 ' + 'x' * 35, '    ' + 'x' * 35, '    ' + 'x' * 10, '  3 end', '  4'])
+    t.keys(DOWN); eq((t.y, t.x), (1, 4)); assert 'Line 1/4' in t.status(), t.status()
+    t.keys(RIGHT, UP); eq((t.y, t.x), (0, 5)); t.keys(END); eq((t.y, t.x), (1, 32)); t.keys(UP); eq((t.y, t.x), (0, 32))
+    t.keys(DOWN, DOWN, DOWN, DOWN); eq((t.y, t.x), (4, 14)); t.keys(UP); eq((t.y, t.x), (3, 32))
+    t.keys(m(0, 5, 2), m(0, 5, 2, 'm'), 'X'); eq(t.text()[1], '    Xeight nine ten eleven twelve'); eq((t.y, t.x), (1, 5))
+    t.keys(BS, SL, SL); eq(t.selected(), 'n '); t.keys(W); assert 'not wrapped' in t.status(), t.status(); eq(t.text()[1], '  2 ' + 'x' * 36)
+    t.keys(W); eq(t.text()[1], '    eight nine ten eleven twelve'); t.keys(CEND, QUIT, 'n'); eq(t.code(), 0)
+    put(line); t = Term([F], cols=40); t.keys(END, *' and more', ' ' * 9); eq((t.y, t.x), (2, 4 + 13)); t.keys(SAVE, QUIT); eq(t.code(), 0); eq(get(), (line + ' and more' + ' ' * 9).encode())
+    put('ab ' * 400 + '\n' + 'z\n' * 3); t = Term([F], rows=8, cols=40); page = lambda: [l[4:] for l in t.text()[:-1]]      # one line, longer than the screen
+    t.keys(*[DOWN] * 9); eq((t.y, page()), (6, ['ab ' * 11 + 'ab'] * 7)); assert t.text()[0].startswith('    ab') and 'Line 1/' in t.status(), t.text()
+    t.keys('\x1b[6~' * 9); eq(t.text()[t.y - 1:t.y + 1], ['  4 z', '  5']); t.keys('\x1b[5~' * 9); eq((t.y, t.text()[0][:6]), (0, '  1 ab'))
+    t.keys(m(65, 5, 5)); eq(t.text()[0][:6], '    ab'); assert not t.shown; t.keys(m(64, 5, 5)); eq(t.text()[0][:6], '  1 ab'); assert t.shown; t.keys(QUIT); eq(t.code(), 0)
+@test
+def minimap():
+    N = ctrl('n'); m = lambda b, x, y, u='M': f'\x1b[<{b};{x};{y}{u}'
+    put('a' * 80 + '\n\n\n\n    b\n\tb\n' + 'x\n' * 394); t = Term([F], rows=22, cols=100, cwd=D); none = [' ' * 10] * 21
+    cells, on = t.map(); eq(cells[:3], ['\u2809' * 10, '\u285c' + ' ' * 9, '\u2847' + ' ' * 9]); eq(on, [0, 1, 2, 3, 4, 5]); eq(t.text()[0], '  1 ' + 'a' * 80)
+    t.keys(m(0, 95, 15)); eq(t.text()[0], ' 47 x'); assert not t.shown and 'Line 1/' in t.status(), t.status()      # a click shows the place, the cursor stays
+    t.keys(m(32, 95, 16)); eq(t.text()[0], ' 70 x'); t.keys(m(32, 95, 9)); eq(t.text()[0], '  1 ' + 'a' * 80); t.keys(m(32, 95, 15), m(0, 95, 15, 'm'), m(32, 95, 18)); eq(t.text()[0], ' 47 x')
+    on = t.map()[1]; t.keys(m(0, 95, on[0] + 1), m(0, 95, on[0] + 1, 'm')); eq(t.text()[0], ' 47 x'); t.keys(CEND); eq(t.map()[1][-1], 20)
+    t.keys(CHOME, DEL * 4); eq(t.map()[0][0][-1], '\u2801'); t.keys(UNDO, N); assert 'hidden' in t.status(), t.status(); eq(t.map(), (none, []))
+    t.keys(N); eq(t.map()[0], cells); t.keys(ctrl('p'), 'zzzz'); eq(''.join(t.text()[:-1]), ''); eq(t.map(), (none, [])); t.keys(ESC); eq(t.map()[0], cells)
+    t.resize(22, 94); eq(t.map()[1], []); t.keys(N, N); assert 'wider' in t.status(), t.status(); t.resize(22, 95); eq(t.map()[0], cells); t.keys(QUIT); eq(t.code(), 0)
+    t = Term([F], cols=100, env={'TERM': 'linux'}); eq(t.map()[1], []); t.keys(QUIT); eq(t.code(), 0)
 @test
 def shortcuts():
     put('a\n')
     for cols in 60, 80, 100, 160:
-        t = Term([F], cols=cols); s = t.status(); eq([k for k in 'SQFPZYXCV' if '^' + k not in s], [], s); assert '^S Save' in s or cols < 80, s
+        t = Term([F], cols=cols); s = t.status(); eq([k for k in 'SQFPZYXCVWN' if '^' + k not in s], [], s); assert '^S Save' in s or cols < 80, s
         t.keys('\r'); assert '^S' in t.status() and t.status().endswith(' Line 2/3'), t.status(); t.keys(QUIT, 'n'); eq(t.code(), 0)
-    eq([k for k in ('Quit', 'Find', 'Go to', 'Undo', 'Redo', 'Cut', 'Copy', 'Paste') if k not in s], [], s)
+    eq([k for k in ('Quit', 'Find', 'Go to', 'Undo', 'Redo', 'Cut', 'Copy', 'Paste', 'Wrap', 'Map') if k not in s], [], s)
 @test
 def rescue():
     put('a\n'); t = Term([F]); t.keys('gerettet '); os.kill(t.pid, signal.SIGHUP); t.code()
@@ -375,13 +407,13 @@ def fuzz():
     global KITTY
     ks = [UP, DOWN, RIGHT, LEFT, HOME, END, SR, SL, SD, SEND, CR, CL, CHOME, CEND, DEL, BTAB, UNDO, REDO, COPY, CUT, PASTE, ALL, BS,
           '\r', '\r', '\t', '\x08', '\x1b[5~', '\x1b[6~', '\x1b[5;2~', '\x1b[1;2A', 'a', 'b ', '"', "'", '/*', '*/', 'ä', '漢', '👍🏽', '👨‍👩‍👧', '#', '(', 'int x = 1;',
-          FIND + 'a\r', FIND + FIND + '\r', FIND + 'zz' + ESC, ctrl('p') + 'a' + DOWN + ESC, '*', '**', '_', '[t](u)', 'http://a.b/c ', '\x1b[<65;5;5M', '\x1b[<64;5;5M', '\x1b[200~x\r\n  y\x1b[201~', SAVE, '\x1b[1;3A', '\x1b[99;99;99z', '\x1bOq']
+          FIND + 'a\r', FIND + FIND + '\r', FIND + 'zz' + ESC, ctrl('w'), ctrl('n'), 'long words and more ' * 5, ctrl('p') + 'a' + DOWN + ESC, '*', '**', '_', '[t](u)', 'http://a.b/c ', '\x1b[<65;5;5M', '\x1b[<64;5;5M', '\x1b[200~x\r\n  y\x1b[201~', SAVE, '\x1b[1;3A', '\x1b[99;99;99z', '\x1bOq']
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     for seed, ext in enumerate(['.c', '.py', '.rs', '.sh', '.md', '.html', '.yml', '.js', '.txt', '.toml', '.css', '.mk']):
         if os.environ.get('SEED', str(seed)) != str(seed): continue
         r = random.Random(seed); p = F + ext; KITTY = seed % 2 == 1
         put(open(__file__, 'rb').read()[:3000] if seed % 3 else 'a\n\tb "c\n/* d\n', p)
-        t = Term([p], rows=r.randint(3, 20), cols=r.randint(8, 90), cwd=D)
+        t = Term([p], rows=r.randint(3, 20), cols=r.randint(8, 150), cwd=D)
         for i in range(60):
             for _ in range(6):
                 x, y = r.randint(1, t.cols), r.randint(1, t.rows)

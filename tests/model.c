@@ -7,6 +7,19 @@
 static u32 rnd(u32 n) { return (u32)rand() % n; }
 static char *snap(u32 *n) { *n = len(); char *p = malloc(*n + 1u); memcpy(p, span(0, *n), *n); return p; }
 
+static u32 slow_rowend(const char *s, u32 n, u32 i, u32 *col) {
+    u32 end = *col + (tw > 1 ? tw - 1 : 1), c = *col, best = i, bc = c, j;
+    for (u32 a = i, blank; i < n; i = j) {
+        u32 c2 = c;
+        blank = s[i] == ' ' || s[i] == '\t';
+        j = adv(s, n, i, &c2);
+        if (i > a && (blank ? c : c2) > end) { *col = best > a ? bc : c; return best > a ? best : i; }
+        c = c2;
+        if (blank) { best = j; bc = c; }
+    }
+    return n;
+}
+
 int main(void) {
     static const char *const bits[] = {
         "a", "rb", " ", "\n", "\n\n", "\"", "'", "`", "/*", "*/", "//", "#", "\"\"\"", "'''", "r#\"", "\"#", "<!--", "-->",
@@ -63,6 +76,30 @@ int main(void) {
             }
             CHECK(lend(l) == n);
             for (u32 p = 0; p < n; ) { u32 q = nextc(p); CHECK(q > p); if (n < 400) CHECK(prevc(q) < q); p = q; }
+            tw = 1 + rnd(20);
+            wrap = rnd(4) > 0;
+            u32 all = 0;
+            for (u32 k = 0; k < ln && n < 400; k++) {       // every character is in one screen row, and found there
+                u32 a = lstart(k), e = lend(k), p = a, r = 0;
+                for (struct vrow v; ; r++) {
+                    v = row_at(k, r, UINT32_MAX);
+                    u32 want_c = v.c0, want_e = wrap ? slow_rowend(span(a, e), e - a, v.a, &want_c) : e - a;
+                    CHECK(v.e == want_e && (a + v.e == e || v.c1 == want_c));
+                    CHECK(v.k == r && a + v.a == p && (v.e > v.a || a == e) && (wrap || a + v.e == e));
+                    CHECK(!wrap || tw < 3 || a + v.e == e || v.c1 - v.c0 <= tw || at(a + v.e - 1) == '\t');
+                    u32 ql = 0, qk = 0;
+                    CHECK(move_rows(&ql, &qk, all + r) && ql == k && qk == r);
+                    CHECK(apart(0, 0, k, r, UINT32_MAX - 9) == all + r);
+                    CHECK(move_rows(&ql, &qk, -(long)(all + r)) && !ql && !qk);
+                    for (; p < a + v.e; p = nextc(p)) {
+                        CHECK(row_at(k, UINT32_MAX, p).k == r);
+                        CHECK(offat(k, r, colat(k, p) - v.c0) == p);
+                    }
+                    if (p == e) break;
+                }
+                CHECK(row_at(k, UINT32_MAX, e).k == r);
+                all += r + 1;
+            }
             if (lang) {
                 states(rnd(ln));
                 int st = 0;
