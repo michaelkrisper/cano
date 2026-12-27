@@ -33,7 +33,7 @@ static build.
 ```sh
 make             # build
 make lint        # warnings as errors; CC=clang also works
-make test        # model test and pty tests, both also under ASan/UBSan (about 3 minutes)
+make test        # model test and pty tests, both also under ASan/UBSan (about 30 seconds)
 make static      # static binary with musl, as attached to the releases
 python3 tests/e2e.py ./cano typing      # a single pty test
 ```

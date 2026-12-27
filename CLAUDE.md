@@ -8,7 +8,7 @@ developed, changes are made only here. Users download static release binaries or
 ```sh
 make             # ./cano
 make lint        # -Werror; CI runs CC=gcc and CC=clang
-make test        # test_model, then tests/e2e.py against ./cano and ./cano-asan (~3 min, mostly fuzz)
+make test        # test_model, then tests/e2e.py against ./cano and ./cano-asan (~30 s, tests run at once; JOBS=1: one by one)
 make static      # musl, static; what the Release workflow attaches
 python3 tests/e2e.py ./cano typing     # single test; SEED=N repeats a fuzz run
 ```
