@@ -94,7 +94,7 @@ class Term:
         else: raise AssertionError((q, a, f))
         assert 0 <= s.y < s.rows and 0 <= s.x <= s.cols, (a, f)
     def settle(s):                  # silent and waiting for input, not for the disk or the CPU
-        while s.pump(.12) or open(f'/proc/{s.pid}/stat').read().rsplit(')')[1].split()[0] != 'S': pass
+        while s.pump(.12) or open(f'/proc/{s.pid}/stat').read().rsplit(')')[1].split()[0] != 'S' or s.pump(.01): pass
     def send(s, b):
         if isinstance(b, str): b = b.encode()
         while b:
