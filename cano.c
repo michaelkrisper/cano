@@ -15,7 +15,7 @@
 // line carries open comments and strings over; hv is the last line whose state
 // is known, an edit just lowers it.
 //
-// Go to (^P): no index is kept. The files are read and searched in slices of a few
+// Go to (^P, Shift twice): no index is kept. The files are read and searched in slices of a few
 // ms while no key comes, so typing never waits for them.
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -1082,14 +1082,21 @@ static int save(void) {
 #define ON "\033[?1049h\033[?7l\033[?2004h\033[?1002h\033[?1006h\033[22;0t"
 #define OFF "\033[23;0t\033[?1006l\033[?1002l\033[?2004l\033[?7h\033[?25h\033[0m\033[?1049l"
 
+// Kitty keyboard protocol: every key as CSI ... u, also Shift alone and releases.
+// The answer to the question at the end tells whether the terminal knows it.
+#define KEYS_ON "\033[>31u\033[?u"
+#define KEYS_OFF "\033[<u"
+
 static struct termios tty0;
-static int raw;
+static int raw, console;            // console: of Linux, would print the above
+static int kitty;                   // the terminal speaks it
 static volatile sig_atomic_t resized = 1, quitsig;
 static str out;                     // goes to the terminal with the next draw
 
 static void restore(void) {
     if (!raw) return;
     raw = 0;
+    if (!console) wall(1, KEYS_OFF, sizeof KEYS_OFF - 1);
     wall(1, OFF, sizeof OFF - 1);
     tcsetattr(0, TCSAFLUSH, &tty0);
 }
@@ -1123,10 +1130,13 @@ static void enter(void) {
     tcsetattr(0, TCSAFLUSH, &t);
     raw = 1;
     sputs(&out, ON);
+    if (!console) sputs(&out, KEYS_ON);
 }
 
 static void term_init(void) {
     if (tcgetattr(0, &tty0) || !isatty(1)) die("stdin/stdout", "not a terminal");
+    const char *term_ = getenv("TERM");
+    console = term_ && !strcmp(term_, "linux");
     struct sigaction sa = { .sa_handler = on_signal };
     sigaction(SIGWINCH, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
@@ -1284,7 +1294,7 @@ static u32 draw_status(u32 cl) {
         } else if (need <= room) {
             for (u32 l; k < nk && need + (l = (u32)strlen(keys[k][1])) <= room; k++) need += l;
             sputs(&row, "  ");
-            for (u32 i = 0; i < nk; i++) { sputs(&row, keys[i][0]); if (i < k) sputs(&row, keys[i][1]); }
+            for (u32 i = 0; i < nk; i++) { sputs(&row, kitty && keys[i][0][2] == 'P' ? " ⇧⇧" : keys[i][0]); if (i < k) sputs(&row, keys[i][1]); }
             w += need;
         }
         right.n = 0;
@@ -1410,6 +1420,50 @@ static int fill(int ms) {
     }
 }
 
+static long long now_ms(void);
+static long long tap0;              // when Shift went down, 0: another key came since
+
+static int kitty_key(int v[4][3]) { // key:shifted:base ; modifiers:event ; text
+    static const int pad[] = { K_LEFT, K_RIGHT, K_UP, K_DOWN, K_PGUP, K_PGDN, K_HOME, K_END, K_NONE, K_DEL };
+    static char text[16];
+    static int taps;
+    int c = v[0][0], m = v[1][0] ? v[1][0] - 1 : 0, up = v[1][1] == 3;
+    if (c == 57441 || c == 57447) {         // Shift: twice within 600 ms and nothing else is ^P
+        long long t = now_ms();
+        if (v[1][1] == 2) return K_NONE;    // held down
+        if (t - tap0 > 600) { taps = 0; tap0 = up ? 0 : t; return K_NONE; }
+        if (!up || ++taps < 2) return K_NONE;
+        tap0 = 0;
+        return C('p');
+    }
+    if (up) return K_NONE;
+    tap0 = 0;
+    if (m & 8) return K_NONE;               // Super
+    if (c == 27) return K_ESC;
+    if (c == 13 || c == 57414) return '\r';
+    if (c == 9) return m & 1 ? K_BTAB : '\t';
+    if (c == 127) return m & 4 ? C('h') : 0x7f;
+    if (c >= 57417 && c <= 57426) return pad[c - 57417] | (m & 1 ? SHIFT : 0) | (m & 4 ? CTRL : 0);
+    if (m & 4 && !(m & 2)) {
+        if (c > 127) c = v[0][2];           // the same key on a Latin layout
+        return c >= 'a' && c <= 'z' ? C(c) : K_NONE;
+    }
+    if (m & 6) return K_NONE;
+    if (!v[2][0] && c >= 32 && (c < 57344 || c > 63743)) v[2][0] = m & 1 && v[0][1] ? v[0][1] : c;
+    kt = text;
+    kn = 0;
+    for (int i = 0; i < 3 && v[2][i] >= 32; i++) {
+        u32 x = (u32)v[2][i];
+        if (x < 0x80) text[kn++] = (char)x;
+        else {
+            int more = x < 0x800 ? 1 : x < 0x10000 ? 2 : 3;
+            text[kn++] = (char)(0xff00 >> (more + 1) | x >> 6 * more);
+            while (more--) text[kn++] = (char)(0x80 | (x >> 6 * more & 63));
+        }
+    }
+    return kn ? K_TEXT : K_NONE;
+}
+
 static int parse(void) {
     char *p = in.p + ipos;
     size_t n = in.n - ipos;
@@ -1457,14 +1511,15 @@ static int parse(void) {
         return K_NONE;
     }
     size_t i = 2;
-    int v[4] = { 0 }, k = 0, mouse = n > 2 && p[2] == '<';
+    int v[4][3] = { 0 }, k = 0, j = 0, mouse = n > 2 && p[2] == '<';     // a:b:c;a:b:c;...
     for (; i < n && !((u8)p[i] >= 0x40 && (u8)p[i] <= 0x7e); i++) {
-        if (p[i] == ';' && k < 3) k++;
-        else if (p[i] >= '0' && p[i] <= '9' && v[k] < 100000) v[k] = v[k] * 10 + p[i] - '0';
+        if (p[i] == ';') { k += k < 3; j = 0; }
+        else if (p[i] == ':') j++;
+        else if (p[i] >= '0' && p[i] <= '9' && j < 3 && v[k][j] < 200000) v[k][j] = v[k][j] * 10 + p[i] - '0';
     }
     if (i == n) return K_MORE;
     char f = p[i++];
-    if (f == '~' && v[0] == 200) {
+    if (f == '~' && v[0][0] == 200) {
         size_t from = scanned > i ? scanned : i;
         char *e = memmem(p + from, n - from, "\033[201~", 6);
         kt = p + i;
@@ -1474,11 +1529,18 @@ static int parse(void) {
         return K_PASTE;
     }
     ipos += i;
+    if (f == 'u') {
+        if (p[2] != '?') return kitty_key(v);
+        kitty = v[0][0] >> 3 & 1;
+        return K_NONE;
+    }
+    tap0 = 0;
     if (mouse) {
-        mb = v[0]; mx = v[1]; my = v[2]; mup = f == 'm';
+        mb = v[0][0]; mx = v[1][0]; my = v[2][0]; mup = f == 'm';
         return K_MOUSE;
     }
-    int m = v[1] ? v[1] - 1 : 0, r = K_NONE;
+    if (v[1][1] == 3) return K_NONE;        // released
+    int m = v[1][0] ? v[1][0] - 1 : 0, r = K_NONE;
     switch (f) {
     case 'A': r = K_UP; break;
     case 'B': r = K_DOWN; break;
@@ -1488,7 +1550,7 @@ static int parse(void) {
     case 'F': r = K_END; break;
     case 'Z': return K_BTAB;
     case '~':
-        switch (v[0]) {
+        switch (v[0][0]) {
         case 1: case 7: r = K_HOME; break;
         case 4: case 8: r = K_END; break;
         case 3: r = K_DEL; break;
@@ -1503,15 +1565,19 @@ static int (*idle)(void);           // work for a few ms while no key comes, 0: 
 
 // Next key. Draws whenever there is nothing left to process.
 static int key(void) {
+    static int drawn;               // since the last key that was not ignored
     for (;;) {
         if (ipos == in.n) {
             in.n = ipos = 0;
-            for (int more = 1; more && (resized || !poll(&(struct pollfd){ 0, POLLIN, 0 }, 1, 0)); draw()) more = idle && idle();
+            for (int more = !drawn || resized || idle; more && (resized || !poll(&(struct pollfd){ 0, POLLIN, 0 }, 1, 0)); draw(), drawn = 1) more = idle && idle();
             fill(-1);
             continue;
         }
-        int k = parse();
-        if (k != K_MORE) { scanned = 0; return k; }
+        int was = kitty, k = parse();
+        if (k != K_MORE) scanned = 0;
+        drawn &= k == K_NONE && kitty == was;
+        if (k == K_NONE) continue;
+        if (k != K_MORE) return k;
         size_t had = in.n;
         int esc = had - ipos == 1;
         if (fill(esc ? 30 : 1000) || in.n > had) continue;

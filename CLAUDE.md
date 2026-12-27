@@ -19,7 +19,9 @@ python3 tests/e2e.py ./cano typing     # single test; SEED=N repeats a fuzz run
 - `langs[]` is the highlighter table: names, comment and string marks, flags, keywords. The state
   scan and the colour scan must agree on every line; `tests/model.c` checks that and the text
   buffer against a naive model.
-- `^P` (`go_to()`): `go_work()` reads and searches the files in 12 ms slices from `key()`, everything
+- Keys arrive in two encodings: the classic one and CSI u (`kitty_key()`), where releases and Shift
+  alone are reported too. `kitty_keys` in `tests/e2e.py` repeats the key tests with the second one.
+- `^P` or a double Shift (`go_to()`): `go_work()` reads and searches the files in 12 ms slices from `key()`, everything
   is freed afterwards. `line_syms()` guesses definitions per line; check changes against real code
   in several languages.
 - A colour byte of the highlighter is a colour plus `LINK`, `BOLD`, `ITALIC`. Links and
