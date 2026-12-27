@@ -7,22 +7,22 @@
 static u32 rnd(u32 n) { return (u32)rand() % n; }
 static char *snap(u32 *n) { *n = len(); char *p = malloc(*n + 1u); memcpy(p, span(0, *n), *n); return p; }
 
-static u32 slow_rowend(const char *s, u32 n, u32 i, u32 *col) {
-    u32 end = *col + (tw > 1 ? tw - 1 : 1), c = *col, best = i, bc = c, j;
-    for (u32 a = i, blank; i < n; i = j) {
+static u32 slow_rowend(const char *s, u32 n, u32 i, u32 *col, u32 in) {
+    u32 end = *col + (tw > 1 ? tw - 1 : 1), c = *col + in, best = i, bc = c, j;
+    for (u32 a = i, blank, text = 0; i < n; i = j) {
         u32 c2 = c;
         blank = s[i] == ' ' || s[i] == '\t';
         j = adv(s, n, i, &c2);
         if (i > a && (blank ? c : c2) > end) { *col = best > a ? bc : c; return best > a ? best : i; }
         c = c2;
-        if (blank) { best = j; bc = c; }
+        if (!blank) text = 1; else if (text) { best = j; bc = c; }
     }
     return n;
 }
 
 int main(void) {
     static const char *const bits[] = {
-        "a", "rb", " ", "\n", "\n\n", "\"", "'", "`", "/*", "*/", "//", "#", "\"\"\"", "'''", "r#\"", "\"#", "<!--", "-->",
+        "a", "rb", " ", "    ", "word", "\n", "\n\n", "\"", "'", "`", "/*", "*/", "//", "#", "\"\"\"", "'''", "r#\"", "\"#", "<!--", "-->",
         "<a b=", ">", "--[[", "]]", "\\", "$x", "${y}", "0x1f", "ä", "\xff", "👍🏽", "\t", "key: ", "k = ", "[s]", "- ", "```", "**b**", "[t](u)", "*", "**", "_", "[", "](", ")", "http://a.b/c",
     };
     for (unsigned seed = 0; seed < 400; seed++) {
@@ -81,11 +81,14 @@ int main(void) {
             u32 all = 0;
             // Every character is in one screen row and found there. Slow, so not after every edit.
             for (u32 k = 0; k < ln && n < 400 && i % 30 == 0; k++) {
-                u32 a = lstart(k), e = lend(k), p = a, r = 0;
+                u32 a = lstart(k), e = lend(k), p = a, r = 0, in = 0;
+                for (u32 q = a; q < e && (at(q) == ' ' || at(q) == '\t'); ) q = nextc(q), in = colat(k, q);
+                if (in > (tw - 1) / 2) in = (tw - 1) / 2;
                 for (struct vrow v; ; r++) {
                     v = row_at(k, r, UINT32_MAX);
-                    u32 want_c = v.c0, want_e = wrap ? slow_rowend(span(a, e), e - a, v.a, &want_c) : e - a;
+                    u32 want_c = v.c0, want_e = wrap ? slow_rowend(span(a, e), e - a, v.a, &want_c, v.in) : e - a;
                     CHECK(v.e == want_e && (a + v.e == e || v.c1 == want_c));
+                    CHECK(v.in == (r ? in : 0) && colat(k, a + v.a) == v.c0 + v.in);
                     CHECK(v.k == r && a + v.a == p && (v.e > v.a || a == e) && (wrap || a + v.e == e));
                     CHECK(!wrap || tw < 3 || a + v.e == e || v.c1 - v.c0 <= tw || at(a + v.e - 1) == '\t');
                     u32 ql = 0, qk = 0;
