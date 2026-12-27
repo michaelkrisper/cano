@@ -35,7 +35,7 @@ cano +120 file      # or file:120
 | ^C ^X ^V | clipboard of the desktop; without a selection the whole line |
 | ^Z ^Y | undo, redo |
 | ^F | search, again for the next hit, arrow up for the previous one; a capital letter makes it case-sensitive |
-| ^G ^A | go to line, select all |
+| ^A | select all |
 | Tab, Shift+Tab | indent, unindent (selected lines) |
 | Shift+arrows, mouse | select |
 
@@ -48,7 +48,6 @@ cano +120 file      # or file:120
   are written in place. A file changed by someone else meanwhile is not overwritten
   without asking.
 - If the terminal disappears, unsaved text ends up in `<file>.cano-save`.
-- The interface is in German.
 - Left out on purpose: replace, several files, line wrapping, configuration.
 
 ## Speed
@@ -65,7 +64,7 @@ files:
 
 ## Relatives
 
-[rano](https://github.com/michaelkrisper/rano) is the same editor in Rust,
+[rano](https://github.com/michaelkrisper/rano) is the same editor in Rust (no longer developed),
 [bano](https://github.com/michaelkrisper/bano) a minimal one in a single line of bash.
 
 ## Contributing

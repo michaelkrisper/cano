@@ -1,7 +1,7 @@
 # cano
 
-Small console editor in C: one file (`cano.c`), libc only, Linux. Twin of rano (Rust), same
-behaviour. Users download static release binaries or run `make install`.
+Small console editor in C: one file (`cano.c`), libc only, Linux. The Rust twin rano is no longer
+developed, changes are made only here. Users download static release binaries or run `make install`.
 
 ## Commands
 
@@ -26,10 +26,9 @@ python3 tests/e2e.py ./cano typing     # single test; SEED=N repeats a fuzz run
 
 - Keep it small: no replace, multiple files, line wrapping or configuration.
 - No new dependency, no second source file.
-- UI strings are German, code, comments and docs English. 4 spaces, `//` comments.
+- Everything is in English, UI included. 4 spaces, `//` comments.
 - A selection must be dropped (`sel = 0`) by every edit that moves text; a stale empty one led to
   deleting past the end.
-- A change in behaviour also goes to rano, together with the same `tests/e2e.py`.
 
 ## Workflow
 
