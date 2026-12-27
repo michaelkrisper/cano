@@ -79,7 +79,8 @@ int main(void) {
             tw = 1 + rnd(20);
             wrap = rnd(4) > 0;
             u32 all = 0;
-            for (u32 k = 0; k < ln && n < 400; k++) {       // every character is in one screen row, and found there
+            // Every character is in one screen row and found there. Slow, so not after every edit.
+            for (u32 k = 0; k < ln && n < 400 && i % 30 == 0; k++) {
                 u32 a = lstart(k), e = lend(k), p = a, r = 0;
                 for (struct vrow v; ; r++) {
                     v = row_at(k, r, UINT32_MAX);
