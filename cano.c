@@ -23,7 +23,7 @@
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
-#include <stdio.h>                  // snprintf only, no FILE buffer
+#include <stdio.h>                  // rename
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -33,6 +33,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <wchar.h>
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
 
 #define TABW 4
 #define HLMAX (1u << 20)            // longer lines stay uncoloured
@@ -54,11 +57,43 @@ static void *grow(void *p, size_t n) {
 static void sadd(str *s, const void *p, size_t n) {
     if (!n) return;
     if (s->n + n > s->cap) { s->cap = (s->n + n) * 3 / 2 + 64; s->p = grow(s->p, s->cap); }
-    memcpy(s->p + s->n, p, n);
+    char *d = s->p + s->n;
     s->n += n;
+    if (n >= 8 && n <= 16) {        // most pieces are short, a call to memcpy() costs more than they do
+        uint64_t a, b;
+        memcpy(&a, p, 8);
+        memcpy(&b, (const char *)p + n - 8, 8);
+        memcpy(d, &a, 8);
+        memcpy(d + n - 8, &b, 8);
+    } else if (n < 8) for (size_t i = 0; i < n; i++) d[i] = ((const char *)p)[i];
+    else memcpy(d, p, n);
 }
 
 static void sputs(str *s, const char *z) { sadd(s, z, strlen(z)); }
+
+// The little of printf that is needed here: %s, %u and %*u.
+static void vfmt(str *s, const char *f, va_list ap) {
+    for (const char *e; *f; f = e) {
+        e = strchrnul(f, '%');
+        sadd(s, f, (size_t)(e - f));
+        if (!*e) break;
+        char t[16], *end = t + sizeof t, *p = end;
+        u32 w = 0;
+        if (*++e == '*') { w = va_arg(ap, u32); e++; }
+        if (*e++ == 's') { sputs(s, va_arg(ap, const char *)); continue; }
+        u32 v = va_arg(ap, u32);
+        do *--p = (char)('0' + v % 10); while (v /= 10);
+        while (p > t && end - p < (long)w) *--p = ' ';
+        sadd(s, p, (size_t)(end - p));
+    }
+}
+
+static void fmt(str *s, const char *f, ...) {
+    va_list ap;
+    va_start(ap, f);
+    vfmt(s, f, ap);
+    va_end(ap);
+}
 
 static int wall(int fd, const char *p, size_t n) {
     while (n) {
@@ -272,7 +307,9 @@ static u32 decode(const char *z, u32 n, u32 *l) {
 }
 
 static int cwidth(u32 c) {
+    static int ready;
     if (c < 0x300) return (c >= 0x20 && c < 0x7f) || c >= 0xa0 ? 1 : -1;
+    if (!ready) { setlocale(LC_CTYPE, "C.UTF-8"); ready = 1; }     // slow, and most files never get here
     return wcwidth((wchar_t)c);
 }
 
@@ -434,10 +471,44 @@ static u8 plain[256];               // bytes that cannot change the state
 static int multi;                   // the language has constructs across lines
 
 static const struct lang *byname(const char *name) {
-    char k[64];
-    snprintf(k, sizeof k, " %s ", name);
-    for (size_t i = 0; i < NLANG; i++) if (strstr(langs[i].names, k)) return &langs[i];
+    static str k;
+    k.n = 0;
+    fmt(&k, " %s ", name);
+    sadd(&k, "", 1);
+    for (size_t i = 0; i < NLANG; i++) if (strstr(langs[i].names, k.p)) return &langs[i];
     return NULL;
+}
+
+// Hash table of the words in kw and ty.
+#define NWORDS 512
+static struct { uint16_t at; u8 n, col; } words[NWORDS];    // at: offset in kw or ty
+
+static u32 hash(const char *w, u32 n) {
+    u32 h = n;
+    for (u32 i = 0; i < n; i++) h = h * 33 ^ (u8)w[i];
+    return h ^ h >> 9;
+}
+
+static void add_words(const char *list, int col) {
+    for (const char *p = list, *e; p && *++p; p = e) {
+        e = strchr(p, ' ');
+        u32 n = (u32)(e - p), h = hash(p, n);
+        while (words[h % NWORDS].n) h++;
+        words[h % NWORDS].at = (uint16_t)(p - list);
+        words[h % NWORDS].n = (u8)n;
+        words[h % NWORDS].col = (u8)col;
+    }
+}
+
+static int word(const char *w, u32 n) {     // colour of a word, 0: not in a list
+    char k[20];
+    if (n > sizeof k) return 0;
+    for (u32 i = 0; i < n; i++) k[i] = lang->fl & NOCASE && w[i] >= 'A' && w[i] <= 'Z' ? (char)(w[i] | 32) : w[i];
+    for (u32 h = hash(k, n); words[h % NWORDS].n; h++) {
+        int col = words[h % NWORDS].col;
+        if (words[h % NWORDS].n == n && !memcmp((col == KEY ? lang->kw : lang->ty) + words[h % NWORDS].at, k, n)) return col;
+    }
+    return 0;
 }
 
 static void pick_lang(const char *path) {
@@ -458,6 +529,9 @@ static void pick_lang(const char *path) {
     hv = d0 = 0;
     d1 = UINT32_MAX;
     if (!lang) return;
+    memset(words, 0, sizeof words);
+    add_words(lang->kw, KEY);
+    add_words(lang->ty, TYP);
     memset(plain, 1, sizeof plain);
     for (const char *q = lang->q; *q; q++) plain[(u8)*q] = 0;
     if (lang->lc) plain[(u8)*lang->lc] = 0;
@@ -466,17 +540,10 @@ static void pick_lang(const char *path) {
     multi = lang->bo || lang->fl & (MLDQ | MLBT | TRIPLE | RUSTQ | MD | XML);
 }
 
-static int inlist(const char *list, const char *w, u32 n) {
-    char k[24];
-    if (!list || n > 20) return 0;
-    k[0] = k[n + 1] = ' ';
-    for (u32 i = 0; i < n; i++) k[i + 1] = lang->fl & NOCASE && w[i] >= 'A' && w[i] <= 'Z' ? (char)(w[i] | 32) : w[i];
-    return memmem(list, strlen(list), k, n + 2) != NULL;
-}
-
 static int has(const char *s, u32 n, u32 i, const char *t) {
-    size_t k = t ? strlen(t) : 0;
-    return k && n - i >= k && !memcmp(s + i, t, k);
+    if (!t || i >= n || s[i] != *t) return 0;
+    size_t k = strlen(t);
+    return n - i >= k && !memcmp(s + i, t, k);
 }
 
 static u8 *hc;                      // colour per byte, NULL: only the state counts
@@ -690,8 +757,8 @@ static int hl(const char *s, u32 n, int st, u8 *c) {
             }
             if (fl & TRIPLE && j < n && j - i <= 2 && (s[j] == '"' || s[j] == '\'')) paint(i, j, STR);
             else if (c) {
-                if (inlist(lang->kw, s + i, j - i)) paint(i, j, KEY);
-                else if (inlist(lang->ty, s + i, j - i)) paint(i, j, TYP);
+                int col = word(s + i, j - i);
+                if (col) paint(i, j, col);
                 else if (fl & CALLS && j < n && s[j] == '(') paint(i, j, FUN);
                 else if ((fl & VAR && j < n && s[j] == '=') || (fl & DASH && j < n && s[j] == ':')) paint(i, j, TAG);
             }
@@ -719,20 +786,24 @@ static void states(u32 l) {         // make the state at the start of line l kno
 // ---- file ------------------------------------------------------------------
 
 static char *name;                  // as given, NULL: none yet
-static char msg[256];
+static const char *msg = "";
 static int crlf, isnew, tabs, iw = 4;       // iw: columns per indent
 static struct stat disk;            // what the file looked like when read or written
 
 static void say(const char *f, ...) {
+    static str s;
     va_list ap;
     va_start(ap, f);
-    vsnprintf(msg, sizeof msg, f, ap);
+    s.n = 0;
+    vfmt(&s, f, ap);
     va_end(ap);
+    sadd(&s, "", 1);
+    msg = s.p;
 }
 
 static void die(const char *what, const char *why) {
     str o = { 0 };
-    sputs(&o, "cano: "); sputs(&o, what); sputs(&o, ": "); sputs(&o, why); sputs(&o, "\n");
+    fmt(&o, "cano: %s: %s\n", what, why);
     wall(2, o.p, o.n);
     exit(1);
 }
@@ -744,7 +815,17 @@ static void index_lines(u32 n) {    // text sits behind the gap, cursor at 0
     lgs = 1;
     lge = 1024;
     const char *b = buf + ge;
-    for (const char *q = b; (q = memchr(q, '\n', (size_t)(b + n - q))); ) {
+    u32 i = 0;
+#ifdef __SSE2__                     // lines are short, so this beats one memchr() per line
+    for (const __m128i nl = _mm_set1_epi8('\n'); n - i >= 64; i += 64) {
+        uint64_t m = 0;
+        for (u32 j = 0; j < 4; j++)
+            m |= (uint64_t)_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(b + i) + j), nl)) << 16 * j;
+        if (have - k < 64) { have += have / 2; lo = grow(lo, have * sizeof *lo); }
+        for (; m; m &= m - 1) lo[k++] = n - i - (u32)__builtin_ctzll(m) - 1;
+    }
+#endif
+    for (const char *q = b + i; (q = memchr(q, '\n', (size_t)(b + n - q))); ) {
         q++;
         if (k == have) { have += have / 2; lo = grow(lo, have * sizeof *lo); }
         lo[k++] = n - (u32)(q - b);
@@ -830,22 +911,25 @@ static int writeout(int fd) {
 // Write next to the file and rename, so a crash or a full disk cannot leave half
 // a file. 1: not possible here (hard link, ACL, foreign owner, mount point).
 static int save_rename(const char *path, const struct stat *st) {
-    char tmp[PATH_MAX + 16];
+    static str tmp;
     const char *base = strrchr(path, '/') + 1;
     if (!S_ISREG(st->st_mode) || st->st_nlink > 1 || listxattr(path, NULL, 0) > 0) return 1;
-    snprintf(tmp, sizeof tmp, "%.*s.%s.XXXXXX", (int)(base - path), path, base);
-    int fd = mkostemp(tmp, O_CLOEXEC), r = 1;
+    tmp.n = 0;
+    sadd(&tmp, path, (size_t)(base - path));
+    fmt(&tmp, ".%s.XXXXXX", base);
+    sadd(&tmp, "", 1);
+    int fd = mkostemp(tmp.p, O_CLOEXEC), r = 1;
     if (fd < 0) return 1;
     struct stat own;
     if (fstat(fd, &own) || ((own.st_uid != st->st_uid || own.st_gid != st->st_gid) && fchown(fd, st->st_uid, st->st_gid))
         || fchmod(fd, st->st_mode & 07777)) goto out;
     r = -1;
     if (writeout(fd) || fsync(fd)) goto out;
-    r = rename(tmp, path) ? 1 : 0;
+    r = rename(tmp.p, path) ? 1 : 0;
 out:;
     int e = errno;
     close(fd);
-    if (r) unlink(tmp);
+    if (r) unlink(tmp.p);
     errno = e;
     return r;
 }
@@ -908,6 +992,7 @@ static int save(void) {
 static struct termios tty0;
 static int raw;
 static volatile sig_atomic_t resized = 1, quitsig;
+static str out;                     // goes to the terminal with the next draw
 
 static void restore(void) {
     if (!raw) return;
@@ -923,7 +1008,7 @@ static void rescue(void) {
     if (buf && modified()) {
         size_t n = name ? strlen(name) : 0;
         if (n + 16 < sizeof p) {
-            if (n) memcpy(p, name, n); else { memcpy(p, "unbenannt", 9); n = 9; }
+            if (n) memcpy(p, name, n); else { memcpy(p, "unnamed", 7); n = 7; }
             memcpy(p + n, ".cano-save", 11);
             int fd = -1;
             for (char d = '1'; fd < 0 && d <= '9'; d++) {
@@ -940,7 +1025,7 @@ static void on_signal(int s) { if (s == SIGWINCH) resized = 1; else quitsig = s;
 static void on_crash(int s) { rescue(); raise(s); }     // SA_RESETHAND: the second one kills
 
 static void term_init(void) {
-    if (!isatty(0) || !isatty(1) || tcgetattr(0, &tty0)) die("stdin/stdout", "not a terminal");
+    if (tcgetattr(0, &tty0) || !isatty(1)) die("stdin/stdout", "not a terminal");
     struct sigaction sa = { .sa_handler = on_signal };
     sigaction(SIGWINCH, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
@@ -953,7 +1038,7 @@ static void term_init(void) {
     cfmakeraw(&t);
     tcsetattr(0, TCSAFLUSH, &t);
     raw = 1;
-    wall(1, ON, sizeof ON - 1);
+    sputs(&out, ON);
 }
 
 // ---- drawing ---------------------------------------------------------------
@@ -963,7 +1048,7 @@ static u32 top, left;
 static int follow = 1;              // bring the cursor into view on the next draw
 static uint64_t *rowh;
 static u8 *rowst;                   // highlighter state each row was drawn with
-static str out, row;
+static str row;
 static str *pr;                     // prompt being typed
 static const char *prlabel;
 
@@ -988,19 +1073,14 @@ static int selrange(u32 *a, u32 *b) {
     return *a != *b;
 }
 
-static void set_attr(int a) {
-    sputs(&row, "\033[0;");
-    sputs(&row, a == 100 ? "7" : a == 101 ? "31;7" : sgr[a]);
-    sputs(&row, "m");
-}
+static void set_attr(int a) { fmt(&row, "\033[0;%sm", a == 100 ? "7" : a == 101 ? "31;7" : sgr[a]); }
 
 static void draw_line(u32 l, int here, u32 sa, u32 sb) {
     static u8 *c;
     static u32 ccap;
-    char t[48];
     u32 a = lstart(l), n = lend(l) - a, i = 0, col = 0, end = left + (u32)(cols - gw);
     int attr = 0;
-    if (gw) sadd(&row, t, (size_t)snprintf(t, sizeof t, "\033[%sm%*u \033[0m", here ? "0" : "38;5;240", gw - 1, l + 1));
+    if (gw) fmt(&row, "\033[%sm%*u \033[0m", here ? "0" : "38;5;240", (u32)gw - 1, l + 1);
     if (lang && n >= ccap) c = grow(c, ccap = n + n / 2 + 256);
     sb = sb > a ? sb - a : 0;       // selection relative to the line from here on
     sa = sa > a ? sa - a : 0;
@@ -1035,11 +1115,11 @@ static void draw_line(u32 l, int here, u32 sa, u32 sb) {
             if (s[i] == '\t' || col < left || col + (u32)w > end) {
                 for (u32 k = col < left ? left : col; k < col + (u32)w && k < end; k++) sadd(&row, " ", 1);
             } else if (odd) {
-                if (w == 2) { t[0] = '^'; t[1] = s[i] ^ 0x40; sadd(&row, t, 2); } else sputs(&row, "\ufffd");
+                if (w == 2) sadd(&row, (char[]){ '^', s[i] ^ 0x40 }, 2); else sputs(&row, "\ufffd");
             } else {
                 sadd(&row, s + i, j - i);
                 // Terminals disagree about long sequences: set the column ourselves.
-                if (j - i > 3) sadd(&row, t, (size_t)snprintf(t, sizeof t, "\033[%uG", (u32)gw + col + (u32)w - left + 1));
+                if (j - i > 3) fmt(&row, "\033[%uG", (u32)gw + col + (u32)w - left + 1);
             }
         }
         i = j;
@@ -1049,12 +1129,17 @@ static void draw_line(u32 l, int here, u32 sa, u32 sb) {
 }
 
 static void flush_row(int r) {
-    char t[32];
-    uint64_t h = 0xcbf29ce484222325u;
-    for (size_t i = 0; i < row.n; i++) h = (h ^ (u8)row.p[i]) * 0x100000001b3u;
+    uint64_t h = row.n, v;
+    sadd(&row, "\0\0\0\0\0\0", 7);
+    row.n -= 7;
+    for (size_t i = 0; i < row.n; i += 8) {     // the last one reaches into the zeros
+        memcpy(&v, row.p + i, 8);
+        h = (h ^ v) * 0x9e3779b97f4a7c15u;
+        h ^= h >> 32;
+    }
     if (rowh[r] != h) {
         rowh[r] = h;
-        sadd(&out, t, (size_t)snprintf(t, sizeof t, "\033[%d;1H\033[0m\033[2K", r + 1));
+        fmt(&out, "\033[%u;1H\033[0m\033[2K", (u32)r + 1);
         sadd(&out, row.p, row.n);
     }
     row.n = 0;
@@ -1081,11 +1166,13 @@ static u32 draw_status(u32 cl) {
         curx = w + 1;
         if (msg[0] && w + width(msg) + 4 < W) { sputs(&row, "   "); w += 3 + putcells(&row, msg, (u32)strlen(msg), W); }
     } else {
-        char right[64];
+        static str right;
         const char *nm = name ? name : "[New]";
         u32 n = nlines(), need = 2 + 3 * KEYS, k = 0;
         if (width(nm) > W / 3 && strrchr(nm, '/')) nm = strrchr(nm, '/') + 1;
-        u32 rw = (u32)snprintf(right, sizeof right, "Line %u/%u ", n, n);     // widest, so that the labels stay put
+        right.n = 0;
+        fmt(&right, "Line %u/%u ", n, n);       // widest, so that the labels stay put
+        u32 rw = (u32)right.n;
         sputs(&row, " ");
         w = 1 + putcells(&row, nm, (u32)strlen(nm), W > 4 ? W - 4 : 0);
         u32 room = W > w + rw + 3 ? W - w - rw - 3 : 0;
@@ -1094,15 +1181,18 @@ static u32 draw_status(u32 cl) {
             sputs(&row, "   ");
             w += 3 + putcells(&row, msg, (u32)strlen(msg), W > w + 3 ? W - w - 3 : 0);
         } else if (need <= room) {
-            for (u32 l; k < KEYS && need + (l = width(keys[k][1])) <= room; k++) need += l;
+            for (u32 l; k < KEYS && need + (l = (u32)strlen(keys[k][1])) <= room; k++) need += l;
             sputs(&row, "  ");
             for (u32 i = 0; i < KEYS; i++) { sputs(&row, keys[i][0]); if (i < k) sputs(&row, keys[i][1]); }
             w += need;
         }
-        rw = (u32)snprintf(right, sizeof right, "Line %u/%u ", cl + 1, n);
+        right.n = 0;
+        fmt(&right, "Line %u/%u ", cl + 1, n);
+        rw = (u32)right.n;
         if (w + rw + 1 <= W) {
             for (; w + rw < W; w++) sputs(&row, " ");
-            w += putcells(&row, right, (u32)strlen(right), rw);
+            sadd(&row, right.p, right.n);
+            w += rw;
         }
     }
     for (; w < W; w++) sputs(&row, " ");
@@ -1110,7 +1200,9 @@ static u32 draw_status(u32 cl) {
 }
 
 static void draw(void) {
-    char t[64];
+    static u32 ptop, pleft, pcl;        // as drawn last time
+    static int pgw, pmarked;
+    int all = resized;
     if (resized) {
         struct winsize ws;
         resized = 0;
@@ -1140,10 +1232,18 @@ static void draw(void) {
     }
     if (top >= n) top = n - 1;
     int marked = selrange(&sa, &sb);
-    static u32 ptop, pleft, pcl;
-    static int pgw, pmarked;
-    int same = top == ptop && left == pleft && gw == pgw && !marked && !pmarked;
     sputs(&out, "\033[?2026h\033[?25l");
+    u32 by = top > ptop ? top - ptop : ptop - top;
+    if (by && by < R && !all && left == pleft && gw == pgw) {       // let the terminal move the rows that stay
+        u32 keep = R - by, from = top > ptop ? by : 0, to = by - from;
+        fmt(&out, "\033[0m\033[1;%ur\033[1;1H\033[%u%s\033[r", R, by, from ? "M" : "L");
+        memmove(rowh + to, rowh + from, keep * sizeof *rowh);
+        memmove(rowst + to, rowst + from, keep);
+        memset(rowh + (from ? keep : 0), 0, by * sizeof *rowh);
+        memset(rowst + (from ? keep : 0), 0xff, by);                // no state, so they are drawn
+        ptop = top;
+    }
+    int same = top == ptop && left == pleft && gw == pgw && !marked && !pmarked;
     for (int r = 0; r < rows; r++) {
         u32 l = top + (u32)r;
         if (lang && l < n) states(l);
@@ -1158,22 +1258,19 @@ static void draw(void) {
     d1 = 0;
     u32 px = draw_status(cl);
     flush_row(rows);
-    if (pr) sadd(&out, t, (size_t)snprintf(t, sizeof t, "\033[0m\033[%d;%uH\033[?25h", rows + 1, px));
+    if (pr) fmt(&out, "\033[0m\033[%u;%uH\033[?25h", R + 1, px);
     else if (cl >= top && cl < top + R && cc >= left && cc < left + W)
-        sadd(&out, t, (size_t)snprintf(t, sizeof t, "\033[0m\033[%u;%uH\033[?25h", cl - top + 1, (u32)gw + cc - left + 1));
+        fmt(&out, "\033[0m\033[%u;%uH\033[?25h", cl - top + 1, (u32)gw + cc - left + 1);
     sputs(&out, "\033[?2026l");
     wall(1, out.p, out.n);
     out.n = 0;
 }
 
 static void title(void) {
-    str o = { 0 };
     const char *b = name && strrchr(name, '/') ? strrchr(name, '/') + 1 : name ? name : "cano";
-    sputs(&o, "\033]2;");
-    putcells(&o, b, (u32)strlen(b), 200);
-    sputs(&o, "\033\\");
-    wall(1, o.p, o.n);
-    free(o.p);
+    sputs(&out, "\033]2;");
+    putcells(&out, b, (u32)strlen(b), 200);
+    sputs(&out, "\033\\");
 }
 
 // ---- keys ------------------------------------------------------------------
@@ -1193,13 +1290,14 @@ static int mb, mx, my, mup;         // K_MOUSE
 
 // Appends input. 0: nothing within ms.
 static int fill(int ms) {
-    for (;;) {
+    for (int blind = ms < 0; ; blind = 0) {     // read() waits by itself unless the terminal is set to O_NONBLOCK
         if (quitsig) { rescue(); _exit(1); }
-        int r = poll(&(struct pollfd){ 0, POLLIN, 0 }, 1, ms);
+        int r = blind ? 1 : poll(&(struct pollfd){ 0, POLLIN, 0 }, 1, ms);
         if (r < 0 && errno == EINTR) { if (resized) return 1; continue; }
         if (r == 0) return 0;
         if (in.cap - in.n < 16384) { in.cap = in.cap * 2 + 32768; in.p = grow(in.p, in.cap); }
         ssize_t n = read(0, in.p + in.n, in.cap - in.n);
+        if (n < 0 && errno == EINTR && resized) return 1;
         if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
         if (n <= 0) { rescue(); _exit(1); }
         in.n += (size_t)n;
@@ -1337,7 +1435,7 @@ static int prompt(const char *label, str *s) {
     int ok = 0;
     prlabel = label;
     pr = s;
-    msg[0] = 0;
+    msg = "";
     for (int k; (k = key()) != K_ESC && k != C('q') && k != C('c'); ) {
         if (k == '\r' || k == '\n') { ok = 1; break; }
         prkey(k);
@@ -1350,7 +1448,7 @@ static int ask(const char *q) {
     static str none;
     prlabel = q;
     pr = &none;
-    msg[0] = 0;
+    msg = "";
     int r = 0;
     while (!r) {
         int k = key();
@@ -1516,7 +1614,7 @@ static void search(void) {
     say("^F Next  ↑ Previous  Enter Done  Esc Cancel");
     for (;;) {
         int k = key();
-        msg[0] = 0;
+        msg = "";
         if (k == '\r' || k == '\n') {
             if (fresh && !there) hit(find(a, 1));
             break;
@@ -1702,7 +1800,7 @@ static int handle(int k) {          // 0: quit
     int m = k & (SHIFT | ALT | CTRL), b = k & ~(SHIFT | ALT | CTRL);
     u32 l = lineof(cur), x, y;
     if (k == K_NONE) return 1;
-    msg[0] = 0;
+    msg = "";
     follow = b != K_MOUSE;
     if (m & ALT) return 1;
     switch (b) {
@@ -1769,7 +1867,6 @@ int main(int argc, char **argv) {
             if (c[1] && !*e && !access(name, F_OK)) line = (u32)v; else *c = ':';
         }
     }
-    setlocale(LC_CTYPE, "C.UTF-8");  // wcwidth, whatever LANG says
     load();
     term_init();
     title();

@@ -1,4 +1,4 @@
-CFLAGS ?= -O2 -Wall -Wextra
+CFLAGS ?= -O3 -Wall -Wextra
 PREFIX ?= $(HOME)/.local
 VERSION := $(shell git describe --tags --match 'v*' 2>/dev/null || echo dev)
 DEFS := -DVERSION='"$(VERSION)"'

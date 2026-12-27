@@ -90,6 +90,12 @@ class Term:
                 if v[i] == 0: s.rev = False
                 if v[i] == 7: s.rev = True
                 i += 1
+        elif f == 'r': s.region = (v[0] - 1, v[1] - 1) if a else (0, s.rows - 1); s.y = s.x = 0
+        elif f in 'LM':
+            lo, hi = s.region; assert lo <= s.y <= hi, s.y
+            for g, e in (s.scr, ' '), (s.inv, False):
+                for _ in range(v[0]):
+                    del g[s.y if f == 'M' else hi]; g.insert(hi if f == 'M' else s.y, [e] * s.cols)
         elif f == 't': pass
         else: raise AssertionError((q, a, f))
         assert 0 <= s.y < s.rows and 0 <= s.x <= s.cols, (a, f)
