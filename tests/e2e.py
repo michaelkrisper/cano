@@ -18,13 +18,13 @@ def w(c):
     return 2 if unicodedata.east_asian_width(c) in 'WF' else 1
 
 class Term:
-    def __init__(s, args, rows=12, cols=60, osc=True, env=None):
+    def __init__(s, args, rows=12, cols=60, osc=True, env=None, cwd='.'):
         s.rows, s.cols, s.osc, s.clip, s.buf = rows, cols, osc, '', b''
         s.blank(); s.sty = ''       # SGR 1, 3, 4 that are on
         s.y = s.x = 0; s.rev = False; s.shown = True; s.alive = True; s.bytes = 0
         s.pid, s.fd = pty.fork()
         if s.pid == 0:
-            time.sleep(.02)
+            time.sleep(.02); os.chdir(cwd)
             os.environ.update(TERM='foot', LANG=LOCALE, ASAN_OPTIONS='detect_leaks=0:log_path=/tmp/cano-asan', **(env or {}))
             os.execv(BIN, [BIN] + args)
         fcntl.ioctl(s.fd, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
@@ -287,6 +287,33 @@ def links():
     t = Term(['+#two', os.path.join(D, 'sub/b c.md')]); t.keys('Z', SAVE, QUIT); eq(t.code(), 0); assert b'\nZ# Two' in get(os.path.join(D, 'sub/b c.md'))
     t = Term([a], env={'PATH': '/nowhere'}); t.keys(RIGHT, RIGHT, ctrl('o')); assert 'xdg-open: ' in t.status(), t.status(); t.keys(QUIT); eq(t.code(), 0)
 @test
+def go_to():
+    d = os.path.join(D, 'go'); os.makedirs(d + '/src/deep'); os.makedirs(d + '/node_modules'); P = ctrl('p')
+    put('int top;\nstatic u32 draw_line(u32 l) {\n    u32 width = 3;\n    struct stat st;\n    draw_line(width);\n}\n#define ROWS 5\n', d + '/src/screen.c')
+    put('import os\nclass Painter:\n    def draw_lines(self):\n        color = "red"\n        return f(color=color)\n', d + '/src/deep/paint.py')
+    put('# Read me\nHow to draw lines with the Painter.\n', d + '/README.md'); put(b'draw_line\0', d + '/x.bin')
+    put('ignored.txt\n', d + '/.gitignore'); put('draw_line here\n', d + '/ignored.txt'); put('draw_line\n', d + '/node_modules/m.js')
+    def find(q, **kw):
+        t = Term(['README.md'], cwd=d, cols=100, **kw); t.keys(P, q); t.wait(lambda: '...' not in t.status()); return t, [l.strip() for l in t.text()[:-1] if l]
+    def close(t): t.keys(ESC); assert t.text()[0].startswith('  1 # Read'), t.text(); t.keys(ESC); eq(t.code(), 0)
+    for git in False, True:
+        if git: subprocess.run(['git', 'init', '-q', d], check=True)
+        t, r = find('scr'); eq(r[0], 'screen.c  src/'); close(t)
+        t, r = find('drwln'); eq(r[:2], ['static u32 draw_line(u32 l) {  src/screen.c:2', 'def draw_lines(self):  src/deep/paint.py:3']); close(t)
+        t, r = find('draw_line'); eq(any('ignored' in x for x in r), not git, r); eq([x for x in r if 'node_mod' in x and not git], []); assert 'draw_line(width);  src/screen.c:5' in r, r; close(t)
+        t, r = find('lines painter'); eq(r, ['How to draw lines with the Painter.  README.md:2']); close(t)
+        t, r = find('screen width'); eq(r[0], 'u32 width = 3;  src/screen.c:3'); close(t)
+        for q, w in ('Painter', 'class Painter:  src/deep/paint.py:2'), ('ROWS', '#define ROWS 5  src/screen.c:7'), ('top', 'int top;  src/screen.c:1'), ('color', 'color = "red"  src/deep/paint.py:4'):
+            t, r = find(q); eq(r[0], w); eq(sum(x == w for x in r), 1); close(t)
+        t, r = find('zzz'); eq(r, []); t.keys('\r'); assert 'Go to: zzz' in t.status(); close(t)
+    t, r = find('drwln'); t.keys(DOWN); assert t.selected().strip().startswith('def draw_lines'), t.selected()
+    t.keys('\r'); t.wait(lambda: 'paint.py' in t.status()); assert 'Line 3/' in t.status(), t.status()
+    t.keys(P, 'paint'); t.keys(P); t.keys(P, 'readme\r'); t.wait(lambda: 'README.md' in t.status()); t.keys(ESC); t.wait(lambda: 'paint.py' in t.status()); t.keys(ESC); t.wait(lambda: 'README.md' in t.status())
+    t.keys('new words\r', P, 'words'); t.wait(lambda: '...' not in t.status()); assert 'new words  ' in t.text()[0] and t.text()[0].endswith('README.md:1'), t.text()[0]     # unsaved text
+    t.keys(BS * 5 + 'how\r'); assert 'Line 3/' in t.status(), t.status(); t.keys(ESC, 'n'); eq(t.code(), 0)
+    t = Term([], cwd=d); t.keys(P, 'screen\r'); t.wait(lambda: 'screen.c' in t.status()); t.keys(ESC); eq(t.code(), 0)     # nothing to come back to
+    t, r = find('draw', rows=6); t.keys(DOWN * 9, '\x1b[5~', '\x1b[<64;5;1M', '\x1b[<0;5;2M', '\x1b[<0;5;2m'); t.wait(lambda: 'Line' in t.status()); assert 'Go to' not in t.status() or '^P' in t.status(); t.keys(ESC, ESC, ESC); eq(t.code(), 0)
+@test
 def display():
     put('\ta\x01\xe4b\n'.encode('latin1') + 'wide 漢字 x\n'.encode() + b'0123456789' * 20 + b'\n'); t = Term([F], cols=40)
     s = t.text(); eq(s[0], '  1     a^A\ufffdb'); eq(s[1], '  2 wide 漢字 x'); eq(len(s[2]), 40)
@@ -297,9 +324,9 @@ def display():
 def shortcuts():
     put('a\n')
     for cols in 60, 80, 100, 160:
-        t = Term([F], cols=cols); s = t.status(); eq([k for k in 'SQFZYXCV' if '^' + k not in s], [], s); assert '^S Save' in s or cols < 80, s
+        t = Term([F], cols=cols); s = t.status(); eq([k for k in 'SQFPZYXCV' if '^' + k not in s], [], s); assert '^S Save' in s or cols < 80, s
         t.keys('\r'); assert '^S' in t.status() and t.status().endswith(' Line 2/3'), t.status(); t.keys(QUIT, 'n'); eq(t.code(), 0)
-    eq([k for k in ('Quit', 'Find', 'Undo', 'Redo', 'Cut', 'Copy', 'Paste') if k not in s], [], s)
+    eq([k for k in ('Quit', 'Find', 'Go to', 'Undo', 'Redo', 'Cut', 'Copy', 'Paste') if k not in s], [], s)
 @test
 def rescue():
     put('a\n'); t = Term([F]); t.keys('gerettet '); os.kill(t.pid, signal.SIGHUP); t.code()
@@ -312,13 +339,13 @@ def small_updates():
 def fuzz():
     ks = [UP, DOWN, RIGHT, LEFT, HOME, END, SR, SL, SD, SEND, CR, CL, CHOME, CEND, DEL, BTAB, UNDO, REDO, COPY, CUT, PASTE, ALL, BS,
           '\r', '\r', '\t', '\x08', '\x1b[5~', '\x1b[6~', '\x1b[5;2~', '\x1b[1;2A', 'a', 'b ', '"', "'", '/*', '*/', 'ä', '漢', '👍🏽', '👨‍👩‍👧', '#', '(', 'int x = 1;',
-          FIND + 'a\r', FIND + FIND + '\r', FIND + 'zz' + ESC, '*', '**', '_', '[t](u)', 'http://a.b/c ', '\x1b[<65;5;5M', '\x1b[<64;5;5M', '\x1b[200~x\r\n  y\x1b[201~', SAVE, '\x1b[1;3A', '\x1b[99;99;99z', '\x1bOq']
+          FIND + 'a\r', FIND + FIND + '\r', FIND + 'zz' + ESC, ctrl('p') + 'a' + DOWN + ESC, '*', '**', '_', '[t](u)', 'http://a.b/c ', '\x1b[<65;5;5M', '\x1b[<64;5;5M', '\x1b[200~x\r\n  y\x1b[201~', SAVE, '\x1b[1;3A', '\x1b[99;99;99z', '\x1bOq']
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     for seed, ext in enumerate(['.c', '.py', '.rs', '.sh', '.md', '.html', '.yml', '.js', '.txt', '.toml', '.css', '.mk']):
         if os.environ.get('SEED', str(seed)) != str(seed): continue
         r = random.Random(seed); p = F + ext
         put(open(__file__, 'rb').read()[:3000] if seed % 3 else 'a\n\tb "c\n/* d\n', p)
-        t = Term([p], rows=r.randint(3, 20), cols=r.randint(8, 90))
+        t = Term([p], rows=r.randint(3, 20), cols=r.randint(8, 90), cwd=D)
         for i in range(60):
             for _ in range(6):
                 x, y = r.randint(1, t.cols), r.randint(1, t.rows)
@@ -332,7 +359,11 @@ def fuzz():
                 for y in range(t.rows): eq((y, a[1][y]), (y, b[1][y]), f'seed {seed} step {i} inverse, {a[0][y]}')
                 eq(a[2:], b[2:], f'seed {seed} step {i} cursor')
             assert t.alive, f'seed {seed} step {i} died, status {os.waitpid(t.pid, 0)[1]}'
-        t.settle(); t.keys('\r'); t.settle(); t.keys(QUIT); t.settle(); t.keys('n'); c = t.code(); eq(c, 0, f'seed {seed}')
+        for _ in range(30):         # out of prompts and of files opened on top
+            t.settle(); t.keys(ESC); t.settle()
+            if not t.alive: break
+            t.keys('n')
+        eq(t.code(), 0, f'seed {seed}')
 
 only = sys.argv[2:]
 bad = 0

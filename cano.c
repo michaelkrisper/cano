@@ -14,7 +14,11 @@
 // Highlighting: a line scanner driven by the table langs[]. One state byte per
 // line carries open comments and strings over; hv is the last line whose state
 // is known, an edit just lowers it.
+//
+// Go to (^P): no index is kept. The files are read and searched in slices of a few
+// ms while no key comes, so typing never waits for them.
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -481,9 +485,9 @@ static const struct lang *byname(const char *name) {
     return NULL;
 }
 
-// Hash table of the words in kw and ty.
 #define NWORDS 512
-static struct { uint16_t at; u8 n, col; } words[NWORDS];    // at: offset in kw or ty
+struct wtab { struct { const char *w; u8 n, col; } e[NWORDS]; };    // hash table of words
+static struct wtab words;           // kw and ty of the language
 
 static u32 hash(const char *w, u32 n) {
     u32 h = n;
@@ -491,33 +495,34 @@ static u32 hash(const char *w, u32 n) {
     return h ^ h >> 9;
 }
 
-static void add_words(const char *list, int col) {
+static void add_words(struct wtab *t, const char *list, int col) {
     for (const char *p = list, *e; p && *++p; p = e) {
         e = strchr(p, ' ');
         u32 n = (u32)(e - p), h = hash(p, n);
-        while (words[h % NWORDS].n) h++;
-        words[h % NWORDS].at = (uint16_t)(p - list);
-        words[h % NWORDS].n = (u8)n;
-        words[h % NWORDS].col = (u8)col;
+        while (t->e[h % NWORDS].n) h++;
+        t->e[h % NWORDS].w = p;
+        t->e[h % NWORDS].n = (u8)n;
+        t->e[h % NWORDS].col = (u8)col;
     }
 }
 
-static int word(const char *w, u32 n) {     // colour of a word, 0: not in a list
+static int word(const struct wtab *t, const char *w, u32 n, int nocase) {   // its col, 0: not in there
     char k[20];
     if (n > sizeof k) return 0;
-    for (u32 i = 0; i < n; i++) k[i] = lang->fl & NOCASE && w[i] >= 'A' && w[i] <= 'Z' ? (char)(w[i] | 32) : w[i];
-    for (u32 h = hash(k, n); words[h % NWORDS].n; h++) {
-        int col = words[h % NWORDS].col;
-        if (words[h % NWORDS].n == n && !memcmp((col == KEY ? lang->kw : lang->ty) + words[h % NWORDS].at, k, n)) return col;
-    }
+    for (u32 i = 0; i < n; i++) k[i] = nocase && w[i] >= 'A' && w[i] <= 'Z' ? (char)(w[i] | 32) : w[i];
+    for (u32 h = hash(k, n); t->e[h % NWORDS].n; h++)
+        if (t->e[h % NWORDS].n == n && !memcmp(t->e[h % NWORDS].w, k, n)) return t->e[h % NWORDS].col;
     return 0;
 }
 
-static void pick_lang(const char *path) {
+static const struct lang *lang_for(const char *path) {
     const char *base = strrchr(path, '/'), *ext;
-    base = base ? base + 1 : path;
-    lang = byname(base);
-    if (!lang && (ext = strrchr(base, '.'))) lang = byname(ext);
+    const struct lang *g = byname(base = base ? base + 1 : path);
+    return !g && (ext = strrchr(base, '.')) ? byname(ext) : g;
+}
+
+static void pick_lang(const char *path) {
+    lang = lang_for(path);
     if (!lang && len() > 2 && at(0) == '#' && at(1) == '!') {
         char l[128];
         u32 n = lend(0) < sizeof l - 1 ? lend(0) : sizeof l - 1;
@@ -531,9 +536,9 @@ static void pick_lang(const char *path) {
     hv = d0 = 0;
     d1 = UINT32_MAX;
     if (!lang) return;
-    memset(words, 0, sizeof words);
-    add_words(lang->kw, KEY);
-    add_words(lang->ty, TYP);
+    memset(&words, 0, sizeof words);
+    add_words(&words, lang->kw, KEY);
+    add_words(&words, lang->ty, TYP);
     memset(plain, 1, sizeof plain);
     for (const char *q = lang->q; *q; q++) plain[(u8)*q] = 0;
     if (lang->lc) plain[(u8)*lang->lc] = 0;
@@ -819,7 +824,7 @@ static int hl(const char *s, u32 n, int st, u8 *c) {
             }
             if (fl & TRIPLE && j < n && j - i <= 2 && (s[j] == '"' || s[j] == '\'')) paint(i, j, STR);
             else if (c) {
-                int col = word(s + i, j - i);
+                int col = word(&words, s + i, j - i, fl & NOCASE);
                 if (col) paint(i, j, col);
                 else if (fl & CALLS && j < n && s[j] == '(') paint(i, j, FUN);
                 else if ((fl & VAR && j < n && s[j] == '=') || (fl & DASH && j < n && s[j] == ':')) paint(i, j, TAG);
@@ -1243,7 +1248,7 @@ static void flush_row(int r) {
 static u32 draw_status(u32 cl) {
     // All keys are always shown, ^O only on a link. If the line is short, the last labels go first.
     static const char *const keys[][2] = {
-        { " ^S", " Save" }, { " ^Q", " Quit" }, { " ^F", " Find" }, { " ^Z", " Undo" }, { " ^Y", " Redo" },
+        { " ^S", " Save" }, { " ^Q", " Quit" }, { " ^F", " Find" }, { " ^P", " Go to" }, { " ^Z", " Undo" }, { " ^Y", " Redo" },
         { " ^X", " Cut" }, { " ^C", " Copy" }, { " ^V", " Paste" }, { " ^O", " Open" },
     };
     enum { KEYS = sizeof keys / sizeof *keys };
@@ -1295,6 +1300,9 @@ static u32 draw_status(u32 cl) {
     return curx;
 }
 
+static int listing;                 // ^P: hits instead of the text
+static void draw_hits(void);
+
 static void draw(void) {
     static u32 ptop, pleft, pcl;        // as drawn last time
     static int pgw, pmarked;
@@ -1312,6 +1320,7 @@ static void draw(void) {
         memset(rowh, 0, sizeof *rowh * (size_t)(rows + 1));
         sputs(&out, "\033[2J");
     }
+    if (listing) { draw_hits(); return; }
     u32 n = nlines(), cl = lineof(cur), cc = colat(cl, cur), sa, sb;
     gw = 4;
     for (u32 v = n; v >= 1000; v /= 10) gw++;
@@ -1490,12 +1499,14 @@ static int parse(void) {
     return r == K_NONE ? r : r | (m & 1 ? SHIFT : 0) | (m & 2 ? ALT : 0) | (m & 4 ? CTRL : 0);
 }
 
+static int (*idle)(void);           // work for a few ms while no key comes, 0: done
+
 // Next key. Draws whenever there is nothing left to process.
 static int key(void) {
     for (;;) {
         if (ipos == in.n) {
             in.n = ipos = 0;
-            if (resized || !poll(&(struct pollfd){ 0, POLLIN, 0 }, 1, 0)) draw();
+            for (int more = 1; more && (resized || !poll(&(struct pollfd){ 0, POLLIN, 0 }, 1, 0)); draw()) more = idle && idle();
             fill(-1);
             continue;
         }
@@ -1655,13 +1666,38 @@ static int matches(const char *p, const char *q, u32 n) {       // q is lower ca
     return 1;
 }
 
+static int folds(const char *q, u32 n) {     // case matters only if there is a capital in it
+    for (u32 i = 0; i < n; i++) if (upper((u8)q[i], i ? (u8)q[i - 1] : 0)) return 0;
+    return 1;
+}
+
+static const char *seek(const char *p, size_t n, const char *q, u32 m, int fold) {      // first match in p..p+n
+    if (!m || m > n) return NULL;
+    const char *e = p + (n - m);
+    char a = q[0] | 0x20, z = q[m - 1] | 0x20;
+#ifdef __SSE2__                     // first and last byte of 16 places at a time
+    const __m128i bit = _mm_set1_epi8(0x20), va = _mm_set1_epi8(a), vz = _mm_set1_epi8(z);
+    for (; e - p >= 16; p += 16) {
+        __m128i x = _mm_cmpeq_epi8(_mm_or_si128(_mm_loadu_si128((const __m128i *)p), bit), va),
+                y = _mm_cmpeq_epi8(_mm_or_si128(_mm_loadu_si128((const __m128i *)(p + m - 1)), bit), vz);
+        for (u32 k = (u32)_mm_movemask_epi8(_mm_and_si128(x, y)); k; k &= k - 1) {
+            const char *c = p + __builtin_ctz(k);
+            if (fold ? matches(c, q, m) : !memcmp(c, q, m)) return c;
+        }
+    }
+#endif
+    for (; p <= e; p++)
+        if ((*p | 0x20) == a && (p[m - 1] | 0x20) == z && (fold ? matches(p, q, m) : !memcmp(p, q, m))) return p;
+    return NULL;
+}
+
 // Case matters only if the query contains a capital. dir < 0: last hit in front
 // of from. Wraps around. UINT32_MAX: none.
 static u32 find(u32 from, int dir) {
-    u32 n = (u32)query.n, tot = len(), fold = 1;
+    u32 n = (u32)query.n, tot = len();
     const char *q = query.p;
     if (!n || n > tot) return UINT32_MAX;
-    for (u32 i = 0; i < n; i++) if (upper((u8)q[i], i ? (u8)q[i - 1] : 0)) fold = 0;
+    int fold = folds(q, n);
     gap_to(tot);
     if (dir < 0) {
         for (u32 k = 0, p = from; k <= tot; k++) {
@@ -1673,14 +1709,8 @@ static u32 find(u32 from, int dir) {
     for (int pass = 0; pass < 2; pass++) {
         u32 a = pass ? 0 : from, e = pass && from + n < tot ? from + n : tot;
         if (e < a + n) continue;
-        if (!fold) {
-            char *h = memmem(buf + a, e - a, q, n);
-            if (h) return (u32)(h - buf);
-            continue;
-        }
-        u8 c = (u8)q[0], C = c >= 'a' && c <= 'z' ? c ^ 32 : c;
-        for (const u8 *p = (u8 *)buf + a, *l = (u8 *)buf + (e - n); p <= l; p++)
-            if ((*p == c || *p == C) && matches((char *)p, q, n)) return (u32)(p - (u8 *)buf);
+        const char *h = seek(buf + a, e - a, q, n, fold);
+        if (h) return (u32)(h - buf);
     }
     return UINT32_MAX;
 }
@@ -1895,25 +1925,35 @@ static void desktop(char *what) {   // opens it with whatever the desktop has fo
     posix_spawnattr_destroy(&sa);
 }
 
-static void nested(char *path, const char *id) {    // a second cano on top, ^Q there leads back
-    str at_id = { 0 };
+static void nested(char *path, char *where) {   // a second cano on top, ^Q there leads back
+    char *args[] = { "cano", where, "--", path, NULL };
     pid_t pid;
-    fmt(&at_id, "+#%s", id);
-    sadd(&at_id, "", 1);
     restore();
-    int e = posix_spawn(&pid, "/proc/self/exe", NULL, NULL, (char *[]){ "cano", at_id.p, "--", path, NULL }, environ);
+    if (!name && !len() && !modified()) execv("/proc/self/exe", args);      // nothing to come back to
+    int e = posix_spawn(&pid, "/proc/self/exe", NULL, NULL, args, environ);
     if (!e) while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) ;
     enter();
     title();
     resized = 1;
     if (e) say("%s: %s", path, strerror(e));
-    free(at_id.p);
+}
+
+static void open_file(char *path, char *where) {    // where: +LINE or +#HEADING
+    static char head[8192];
+    struct stat st = { 0 };
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) { say("%s: %s", path, strerror(errno)); return; }
+    fstat(fd, &st);
+    ssize_t n = read(fd, head, sizeof head);
+    close(fd);
+    if (name && !isnew && st.st_dev == disk.st_dev && st.st_ino == disk.st_ino) {
+        if (where[1] == '#' && where[2]) heading(where + 2); else goto_line((u32)strtoul(where + 1, NULL, 10));
+    } else if (S_ISREG(st.st_mode) && n >= 0 && !memchr(head, 0, (size_t)n)) nested(path, where);
+    else desktop(path);
 }
 
 static void open_link(char *u) {
-    static str path;
-    static char head[8192];
-    struct stat st = { 0 };
+    static str path, where;
     size_t k = strspn(u, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-");
     if (k && u[k] == ':') {
         if (!strncasecmp(u, "http:", 5) || !strncasecmp(u, "https:", 6) || !strncasecmp(u, "mailto:", 7)) desktop(u);
@@ -1924,23 +1964,454 @@ static void open_link(char *u) {
     if (id) *id++ = 0; else id = "";
     if (*id) unescape(id);
     unescape(u);
-    int here = !*u;
-    if (!here) {
-        const char *b = name ? strrchr(name, '/') : NULL;
-        path.n = 0;
-        if (*u != '/') { if (b) sadd(&path, name, (size_t)(b - name) + 1); else sputs(&path, "./"); }
-        sputs(&path, u);
-        sadd(&path, "", 1);
-        int fd = open(path.p, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-        if (fd < 0) { say("%s: %s", path.p, strerror(errno)); return; }
-        fstat(fd, &st);
-        ssize_t n = read(fd, head, sizeof head);
-        close(fd);
-        here = !isnew && st.st_dev == disk.st_dev && st.st_ino == disk.st_ino;
-        if (!here && S_ISREG(st.st_mode) && n >= 0 && !memchr(head, 0, (size_t)n)) { nested(path.p, id); return; }
-        if (!here) { desktop(path.p); return; }
+    if (!*u) { if (*id) heading(id); else goto_line(1); return; }
+    const char *b = name ? strrchr(name, '/') : NULL;
+    path.n = where.n = 0;
+    if (*u != '/') { if (b) sadd(&path, name, (size_t)(b - name) + 1); else sputs(&path, "./"); }
+    sputs(&path, u);
+    sadd(&path, "", 1);
+    fmt(&where, "+#%s", id);
+    sadd(&where, "", 1);
+    open_file(path.p, where.p);
+}
+
+// ---- go to everything ------------------------------------------------------
+//
+// ^P reads the files below the current folder while no key comes: names first,
+// then definitions and text. Every change of the query starts over. All of it is
+// dropped again afterwards, so nothing has to be kept up to date.
+
+#define MAXSRC 100000               // files
+#define MAXSRCLEN (4u << 20)        // only the name of longer ones
+#define MAXSRCS ((size_t)256 << 20) // all texts together
+#define HITS 500
+
+struct src { u32 path, n, s0, s1; size_t at; u8 got; };     // text at..at+n, definitions s0..s1
+struct sym { u32 at, n, mask; };    // in the text of its file; mask: letters in it
+struct hit { u32 score, src, at, n; u8 kind; };             // the name, or the line for INTEXT
+enum { INNAME, INSYM, INTEXT };
+
+static str paths, texts, goq;       // goq: what was typed
+static struct src *srcs;
+static struct sym *syms;
+static u32 nsrc, csrc, nsym, csym, nextsrc;
+static struct hit hits[HITS];
+static u32 nhits, pick, hittop;
+static struct { const char *q; u32 n, mask; } term[8];      // all of them must be found
+static u32 nterm;
+static int gofold, stale;           // stale: goq has changed
+
+static void add_src(size_t path) {
+    if (nsrc == csrc) srcs = grow(srcs, (csrc = csrc * 2 + 256) * sizeof *srcs);
+    srcs[nsrc++] = (struct src){ .path = (u32)path };
+}
+
+static int git_files(void) {        // knows .gitignore. 0: no repository or no git
+    static char b[65536];
+    posix_spawn_file_actions_t fa;
+    pid_t pid;
+    int fd[2], st = 1;
+    ssize_t n;
+    if (pipe2(fd, O_CLOEXEC)) return 0;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&fa, fd[1], 1);
+    posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+    // fsmonitor would be a program that the repository chooses
+    char *args[] = { "git", "-c", "core.fsmonitor=false", "ls-files", "-coz", "--exclude-standard", NULL };
+    int e = posix_spawnp(&pid, "git", &fa, NULL, args, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(fd[1]);
+    while (!e && ((n = read(fd[0], b, sizeof b)) > 0 || (n < 0 && errno == EINTR))) if (n > 0) sadd(&paths, b, (size_t)n);
+    close(fd[0]);
+    if (!e) while (waitpid(pid, &st, 0) < 0 && errno == EINTR) ;
+    if (e || st) { paths.n = 0; return 0; }
+    for (size_t i = 0, l; i < paths.n && nsrc < MAXSRC; i += l + 1) {
+        l = strlen(paths.p + i);
+        if (l && paths.p[i + l - 1] != '/') add_src(i);
     }
-    if (*id) heading(id); else goto_line(1);
+    return 1;
+}
+
+static void walk(void) {            // near files first
+    static str dirs, d;
+    dirs.n = 0;
+    sadd(&dirs, "", 1);
+    for (size_t i = 0; i < dirs.n && nsrc < MAXSRC; i += strlen(dirs.p + i) + 1) {
+        d.n = 0;
+        sputs(&d, dirs.p + i);
+        size_t dn = d.n;
+        sadd(&d, "", 1);
+        DIR *h = opendir(dn ? d.p : ".");
+        for (struct dirent *e; h && (e = readdir(h)) && nsrc < MAXSRC; ) {
+            struct stat st;
+            int t = e->d_type;
+            if (e->d_name[0] == '.') continue;
+            d.n = dn;
+            sputs(&d, e->d_name);
+            sadd(&d, "", 1);
+            if (t == DT_UNKNOWN && !lstat(d.p, &st)) t = IFTODT(st.st_mode);
+            if (t == DT_REG) { add_src(paths.n); sadd(&paths, d.p, d.n); }
+            else if (t == DT_DIR && strcmp(e->d_name, "node_modules") && strcmp(e->d_name, "target") && strcmp(e->d_name, "__pycache__")) {
+                sadd(&dirs, d.p, d.n - 1);
+                sadd(&dirs, "/", 2);
+            }
+        }
+        if (h) closedir(h);
+    }
+}
+
+static u32 letters(const char *s, u32 n) {
+    u32 m = 0;
+    for (u32 i = 0; i < n; i++) m |= 1u << ((s[i] | 0x20) & 31);
+    return m;
+}
+
+static void add_sym(const char *text, const char *s, u32 n) {
+    static struct { u32 h, src; } seen[8192];
+    if (*s >= '0' && *s <= '9') return;
+    u32 h = hash(s, n), i = h;
+    for (; seen[i % 8192].src == nextsrc + 1; i++) {        // only the first one in a file
+        if (seen[i % 8192].h == h) return;
+        if (i - h > 32) break;
+    }
+    seen[i % 8192].h = h;
+    seen[i % 8192].src = nextsrc + 1;
+    if (nsym == csym) syms = grow(syms, (csym = csym * 2 + 1024) * sizeof *syms);
+    syms[nsym++] = (struct sym){ (u32)(s - text), n, letters(s, n) };
+}
+
+// What a line of code defines, judged by its looks: a word behind fn, class, let...,
+// type name( without a semicolon at the end, name = and type name;
+static void line_syms(const char *text, const char *p, const char *e, u32 fl) {
+    enum { SURE = 1, TAGGED, OTHERS, SKIP };    // TAGGED: struct x, but not struct x y
+    static struct wtab kinds;
+    if (!kinds.e[hash("fn", 2) % NWORDS].n) {
+        add_words(&kinds, " fn func function fun def class trait interface type mod module namespace let var val local macro_rules object record protocol table view procedure trigger define ", SURE);
+        add_words(&kinds, " struct union enum ", TAGGED);
+        add_words(&kinds, " return if else elif for while switch case goto do break continue throw throws new delete await yield import from use using package include require raise assert del print echo exit in is and or select insert update drop alter where with try catch finally except then when match go defer sizeof ", OTHERS);
+        add_words(&kinds, " mut not exists replace temp temporary unique static async unsafe ", SKIP);
+    }
+    const char *last = NULL, *typed = NULL, *q;
+    u32 ln = 0, tn = 0, nw = 0;         // words so far
+    int def = 0, list = 0, semi = fl & PRE || (fl & ~(u32)CALLS) == 0;
+    while (p < e) {
+        char c = *p;
+        if (isw(c)) {
+            const char *w = p;
+            while (p < e && isw(*p)) p++;
+            u32 n = (u32)(p - w);
+            int k = word(&kinds, w, n, fl & NOCASE);
+            if (n == 5 && !memcmp(w, "const", 5)) k = fl & (MLBT | RUSTQ) ? SURE : SKIP;
+            if (k == OTHERS && !nw) return;
+            for (q = p; q < e && *q == ' '; ) q++;
+            if (def && !k && (def == SURE || q == e || !(isw(*q) || *q == '*' || *q == '&'))) { add_sym(text, w, n); return; }
+            if (def == TAGGED) def = 0;
+            if (k == SURE || k == TAGGED) def = k;
+            last = w;
+            ln = n;
+            nw++;
+        } else if (c == ' ' || c == '\t' || c == '*' || c == '&' || c == '?' || c == '!') p++;
+        else if (c == '(') {
+            int d = 0;
+            for (q = p; q < e; q++) if (*q == '(') d++; else if (*q == ')' && !--d) break;
+            if (def) { if (q == e) return; p = q + 1; continue; }       // func (r *T) name(
+            if (fl & NOCASE) return;                                    // SQL: DEFAULT (...
+            if (last && e[-1] != ';' && (nw > 1 || (q < e && (e[-1] == '{' || (fl & VAR && q == p + 1))))) add_sym(text, last, ln);
+            return;
+        } else if (c == ':') {
+            if (p + 1 < e && p[1] == ':') { p += 2; continue; }
+            if (!typed) { typed = last; tn = ln; }
+            p++;
+        } else if (c == '=') {
+            if (p + 1 < e && (p[1] == '=' || p[1] == '>')) return;
+            if (fl & (TRIPLE | MLBT) && p[-1] != ' ' && p[-1] != ':') return;       // f(x=1), <a b=...>
+            if (typed) add_sym(text, typed, tn); else if (last) add_sym(text, last, ln);
+            return;
+        } else if (c == ',' || c == ';' || c == '[') {
+            if (!semi || !last || (!list && nw < 2)) return;
+            add_sym(text, last, ln);
+            if (c != ',') return;
+            list = 1;
+            p++;
+        } else if (c == '<') {
+            int d = 0;
+            for (; p < e; p++) if (*p == '<') d++; else if (*p == '>' && !--d) break;
+            p++;
+        } else return;
+    }
+}
+
+static void add_syms(const char *text, u32 n, const struct lang *g) {
+    if (!g || g->fl & LAX || !(g->fl & (CALLS | VAR | MD))) return;
+    int fence = 0;
+    for (const char *p = text, *end = text + n, *nl; p < end; p = nl + 1) {
+        const char *e = nl = memchr(p, '\n', (size_t)(end - p));
+        if (!nl) e = nl = end;
+        while (p < e && (*p == ' ' || *p == '\t')) p++;
+        while (e > p && (e[-1] == ' ' || e[-1] == '\r')) e--;
+        if (p == e) continue;
+        if (g->fl & MD) {
+            if (e - p > 2 && (!memcmp(p, "```", 3) || !memcmp(p, "~~~", 3))) fence = !fence;
+            if (fence || *p != '#') continue;
+            while (p < e && (*p == '#' || *p == ' ')) p++;
+            if (p < e) add_sym(text, p, e - p > 200 ? 200 : (u32)(e - p));
+        } else if (*p == '#' && g->fl & PRE) line_syms(text, p + 1, e, g->fl);
+        else if (isw(*p)) line_syms(text, p, e, g->fl);
+    }
+}
+
+static void read_src(struct src *f) {
+    const char *path = paths.p + f->path;
+    struct stat st;
+    f->got = 1;
+    f->s0 = f->s1 = nsym;
+    if (texts.n > MAXSRCS) return;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return;
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size <= MAXSRCLEN) {
+        f->at = texts.n;
+        if (name && !isnew && st.st_dev == disk.st_dev && st.st_ino == disk.st_ino) {
+            if (len() <= MAXSRCLEN) sadd(&texts, span(0, len()), len());        // as it is now, not as saved
+        } else {
+            size_t want_ = texts.n + (size_t)st.st_size;
+            if (want_ > texts.cap) texts.p = grow(texts.p, texts.cap = want_ + want_ / 2 + 65536);
+            for (ssize_t r; texts.n < want_ && (r = read(fd, texts.p + texts.n, want_ - texts.n)) > 0; ) texts.n += (size_t)r;
+        }
+        f->n = (u32)(texts.n - f->at);
+        if (f->n && memchr(texts.p + f->at, 0, f->n < 8192 ? f->n : 8192)) { texts.n = f->at; f->n = 0; }
+    }
+    close(fd);
+    if (f->n) add_syms(texts.p + f->at, f->n, lang_for(path));
+    f->s1 = nsym;
+}
+
+static int edge(const char *s, u32 i) {     // does a part of a name start here?
+    return !i || !isw(s[i - 1]) || s[i - 1] == '_' || (s[i] >= 'A' && s[i] <= 'Z' && s[i - 1] >= 'a');
+}
+
+// How well q fits s, 0: not at all. In one piece is best, but its letters in the
+// right order will do. mark: is set to 1 where they are.
+static u32 fuzzy(const char *s, u32 n, const char *q, u32 m, u8 *mark) {
+    u32 best = 0, at = 0, i = 0, k = 0;
+    for (const char *p = s; (p = seek(p, (size_t)(s + n - p), q, m, gofold)); p++) {
+        i = (u32)(p - s);
+        u32 v = 600 + (!i ? 200 : edge(s, i) ? 100 : 0) + (m == n ? 200 : 0);
+        if (v > best) { best = v; at = i; }
+    }
+    u32 extra = n - m < 99 ? n - m : 99;        // the shorter name is the better one
+    if (best) {
+        if (mark) memset(mark + at, 1, m);
+        return best - extra;
+    }
+    if (m < 3 || m > n) return 0;
+    #define SAME(a, b) ((a) == (b) || (gofold && (a) >= 'A' && (a) <= 'Z' && ((a) | 32) == (b)))
+    for (i = 0; i < n && k < m; i++) if (SAME(s[i], q[k])) k++;
+    if (k < m) return 0;
+    int v = 300;
+    while (k) {                     // back from the end, that gives the shortest piece
+        i--;
+        if (!SAME(s[i], q[k - 1])) { v -= 10; continue; }
+        k--;
+        if (mark) mark[i] = 1;
+        if (edge(s, i)) v += 25;
+    }
+    return v < 150 ? 0 : (u32)v - extra;
+}
+
+static void add_hit(u32 score, u32 src, u32 at, u32 n, int kind) {
+    if (nhits == HITS && score <= hits[HITS - 1].score) return;
+    if (kind == INTEXT)             // the line is there already because of what it defines
+        for (u32 i = 0; i < nhits; i++) if (hits[i].src == src && hits[i].kind == INSYM && hits[i].at >= at && hits[i].at < at + n) return;
+    u32 i = nhits < HITS ? nhits++ : HITS - 1;
+    for (; i && hits[i - 1].score < score; i--) hits[i] = hits[i - 1];
+    hits[i] = (struct hit){ score, src, at, n, (u8)kind };
+}
+
+static void name_hits(void) {
+    nterm = 0;
+    gofold = folds(goq.p, (u32)goq.n);
+    for (u32 i = 0, j; i < goq.n && nterm < 8; i = j + 1) {
+        for (j = i; j < goq.n && goq.p[j] != ' '; ) j++;
+        if (j == i) continue;
+        term[nterm].q = goq.p + i;
+        term[nterm].n = j - i;
+        term[nterm++].mask = letters(goq.p + i, j - i);
+    }
+    nhits = pick = hittop = nextsrc = 0;
+    for (u32 f = 0; f < nsrc; f++) {
+        const char *path = paths.p + srcs[f].path, *base = strrchr(path, '/');
+        u32 n = (u32)strlen(path), b = base ? (u32)(base - path) + 1 : 0, sum = 0, t = 0, v = 1;
+        for (; t < nterm && v; t++) {
+            if (!(v = fuzzy(path + b, n - b, term[t].q, term[t].n, NULL)) && (v = fuzzy(path, n, term[t].q, term[t].n, NULL))) v = v > 250 ? v - 250 : 1;
+            sum += v;
+        }
+        if (!nterm) for (u32 i = sum = 1000; i-- > 0; path++) { if (!*path) break; if (*path == '/' && sum > 50) sum -= 50; }
+        if (v) add_hit(nterm ? sum / nterm + 60 : sum, f, 0, 0, INNAME);
+    }
+}
+
+static void text_hits(u32 f) {
+    struct src *x = &srcs[f];
+    if (!x->got) read_src(x);
+    if (!nterm || !x->n) return;
+    const char *path = paths.p + x->path, *s = texts.p + x->at, *e = s + x->n;
+    u32 inpath = 0, lead = 0, best = 0;     // a term may also name the file. lead: the longest one that does not
+    for (u32 t = 0; t < nterm; t++) if (seek(path, strlen(path), term[t].q, term[t].n, gofold)) inpath |= 1u << t;
+    if (inpath == (1u << nterm) - 1) inpath = 0;
+    for (u32 t = 0; t < nterm; t++) if (!(inpath >> t & 1) && term[t].n > best) { best = term[t].n; lead = t; }
+    for (u32 i = x->s0; i < x->s1; i++) {
+        const struct sym *y = &syms[i];
+        u32 sum = 0, own = 0, t = 0, v = 1;
+        for (; t < nterm && v; t++) {
+            v = (y->mask & term[t].mask) == term[t].mask ? fuzzy(s + y->at, y->n, term[t].q, term[t].n, NULL) : 0;
+            if (v) own = 1; else if (inpath >> t & 1) v = 100;
+            sum += v;
+        }
+        if (v && own) add_hit(sum / nterm + 40, f, y->at, y->n, INSYM);
+    }
+    if (best < 2) return;
+    for (const char *p = s; (p = seek(p, (size_t)(e - p), term[lead].q, best, gofold)); ) {
+        if (nhits == HITS && hits[HITS - 1].score >= 310) return;
+        const char *a = memrchr(s, '\n', (size_t)(p - s)), *b = memchr(p, '\n', (size_t)(e - p));
+        a = a ? a + 1 : s;
+        if (!b) b = e;
+        u32 t = 0;
+        while (t < nterm && (t == lead || inpath >> t & 1 || seek(a, (size_t)(b - a), term[t].q, term[t].n, gofold))) t++;
+        int whole = (p == a || !isw(p[-1])) && (p + best == b || !isw(p[best]));
+        if (t == nterm) add_hit(whole ? 310 : 250, f, (u32)(a - s), (u32)(b - a), INTEXT);
+        if (b == e) return;
+        p = b + 1;
+    }
+}
+
+static int go_work(void) {
+    long long end = now_ms() + 12;
+    if (stale) name_hits();
+    stale = 0;
+    while (nextsrc < nsrc && now_ms() < end) { text_hits(nextsrc); nextsrc++; }
+    say("%u%s in %u files%s", nhits, nhits == HITS ? "+" : "", nsrc, nextsrc < nsrc ? " ..." : "");
+    return nextsrc < nsrc;
+}
+
+static u32 hit_line(const struct hit *h) {
+    u32 l = 1;
+    const char *p = texts.p + srcs[h->src].at, *e = p + h->at;
+    if (h->kind != INNAME) for (; (p = memchr(p, '\n', (size_t)(e - p))); p++) l++;
+    return h->kind == INNAME ? 0 : l;
+}
+
+static void draw_hit(const struct hit *h, int on) {     // what was found, then grey where it is
+    static u8 c[512];               // colour per byte
+    static str where;
+    const char *path = paths.p + srcs[h->src].path, *base = strrchr(path, '/'), *s = base ? base + 1 : path;
+    u32 n = (u32)strlen(s), W = (u32)cols - 1, o = 0, on_ = 0;
+    where.n = 0;
+    if (h->kind == INNAME) { sadd(&where, path, (size_t)(s - path)); on_ = n; }
+    else {
+        const char *t = texts.p + srcs[h->src].at, *e = t + srcs[h->src].n, *a = t + h->at, *b = memchr(a, '\n', (size_t)(e - a)), *p;
+        fmt(&where, "%s:%u", path, hit_line(h));
+        if (!b) b = e;
+        if (h->kind == INSYM) { p = memrchr(t, '\n', h->at); s = p ? p + 1 : t; }
+        else { s = a; if ((p = seek(a, (size_t)(b - a), term[0].q, term[0].n, gofold)) && p - a > 200) s = p - 40; }
+        while (s < b && (issp(*s) || ((u8)*s & 0xc0) == 0x80)) s++;
+        n = (u32)(b - s);
+        if (h->kind == INSYM) { o = (u32)(a - s); on_ = h->n; }
+    }
+    if (n > sizeof c) for (n = sizeof c; n && ((u8)s[n] & 0xc0) == 0x80; ) n--;
+    memset(c, 0, n);
+    if (o + on_ > n) on_ = o < n ? n - o : 0;
+    for (u32 t = 0; t < nterm; t++) {
+        if (h->kind != INTEXT) { if (on_) fuzzy(s + o, on_, term[t].q, term[t].n, c + o); }
+        else for (const char *p = s; (p = seek(p, (size_t)(s + n - p), term[t].q, term[t].n, gofold)); p += term[t].n) memset(c + (p - s), 1, term[t].n);
+    }
+    for (u32 i = 0; i < n; i++) {
+        int own = i >= o && i < o + on_;
+        c[i] = i && ((u8)s[i] & 0xc0) == 0x80 ? c[i - 1] : (u8)((c[i] ? BOLD | LINK : 0) | (own ? h->kind == INNAME ? FUN : TYP : DEF));
+    }
+    u32 room = W > where.n + 3 ? W - (u32)where.n - 3 : W / 2, w = 1;
+    sputs(&row, on ? "\033[0;7m " : "\033[0m ");
+    for (u32 i = 0, j; i < n && w <= room; i = j) {
+        char ch = s[i] == '\t' ? ' ' : s[i];
+        for (j = i + 1; j < n && s[i] != '\t' && s[j] != '\t' && c[j] == c[i]; ) j++;
+        if (!on) set_attr(c[i]);
+        u32 got = putcells(&row, ch == s[i] ? s + i : &ch, j - i, room + 1 - w);
+        w += got;
+        if (!got && j - i > 1) break;
+    }
+    sputs(&row, on ? "  " : "\033[0;38;5;245m  ");
+    w += 2;
+    w += putcells(&row, where.p, (u32)where.n, W > w ? W - w : 0);
+    if (on) for (; w < (u32)cols; w++) sputs(&row, " ");
+}
+
+static void draw_hits(void) {
+    u32 R = (u32)rows;
+    if (pick < hittop) hittop = pick;
+    if (pick >= hittop + R) hittop = pick - R + 1;
+    sputs(&out, "\033[?2026h\033[?25l");
+    for (u32 r = 0; r < R; r++) {
+        if (hittop + r < nhits) draw_hit(&hits[hittop + r], hittop + r == pick);
+        flush_row((int)r);
+    }
+    u32 px = draw_status(0);
+    flush_row(rows);
+    fmt(&out, "\033[0m\033[%u;%uH\033[?25h\033[?2026l", R + 1, px);
+    wall(1, out.p, out.n);
+    out.n = 0;
+}
+
+static void go_to(void) {
+    static str path, where;
+    u32 a, b;
+    int fresh = 1, jump = 0;
+    goq.n = 0;
+    if (selrange(&a, &b) && b - a < 200 && !memchr(span(a, b), '\n', b - a)) sadd(&goq, span(a, b), b - a);
+    if (!git_files()) walk();
+    pr = &goq;
+    prlabel = "Go to: ";
+    listing = stale = 1;
+    idle = go_work;
+    while (!jump) {
+        int k = key();
+        u32 page = (u32)rows, end = nhits ? nhits - 1 : 0;
+        if (k == K_ESC || k == C('q') || k == C('c') || k == C('p')) break;
+        if (k == '\r' || k == '\n') {
+            if (stale) while (go_work()) ;
+            jump = nhits > 0;
+        } else if (k == K_UP) pick -= pick > 0;
+        else if (k == K_DOWN) pick += pick < end;
+        else if (k == K_PGUP) pick = pick > page ? pick - page : 0;
+        else if (k == K_PGDN) pick = pick + page < end ? pick + page : end;
+        else if (k == K_MOUSE) {
+            if (mb & 64) pick = mb & 1 ? (pick + 3 < end ? pick + 3 : end) : pick > 3 ? pick - 3 : 0;
+            else if (mup && !(mb & 3) && my >= 1 && my <= rows && hittop + (u32)my - 1 < nhits) { pick = hittop + (u32)my - 1; jump = 1; }
+        } else {
+            if (fresh && goq.n && (k == K_TEXT || k == K_PASTE || k == 0x7f)) { goq.n = 0; stale = 1; }
+            if (prkey(k)) stale = 1;
+            fresh = 0;
+        }
+    }
+    if (jump) {
+        path.n = where.n = 0;
+        sputs(&path, "./");
+        sputs(&path, paths.p + srcs[hits[pick].src].path);
+        sadd(&path, "", 1);
+        fmt(&where, "+%u", hit_line(&hits[pick]));
+        sadd(&where, "", 1);
+    }
+    pr = NULL;
+    idle = NULL;
+    listing = 0;
+    d0 = 0;
+    d1 = UINT32_MAX;                // draw the text again
+    msg = "";
+    free(paths.p); free(texts.p); free(srcs); free(syms);
+    paths = texts = (str){ 0 };
+    srcs = NULL;
+    syms = NULL;
+    nsrc = csrc = nsym = csym = nhits = 0;
+    if (jump) open_file(path.p, where.p);
 }
 
 static void mouse(void) {
@@ -2041,6 +2512,7 @@ static int handle(int k) {          // 0: quit
     case C('v'): paste(); break;
     case C('a'): anchor = 0; cur = len(); sel = 1; follow = 0; break;
     case C('f'): search(); break;
+    case C('p'): go_to(); break;
     case C('o'): if ((u = cur_link())) open_link(u); else say("No link here"); break;
     }
     return 1;
