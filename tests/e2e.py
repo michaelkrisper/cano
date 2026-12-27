@@ -20,7 +20,7 @@ def w(c):
 class Term:
     def __init__(s, args, rows=12, cols=60, osc=True, env=None):
         s.rows, s.cols, s.osc, s.clip, s.buf = rows, cols, osc, '', b''
-        s.scr = [[' '] * cols for _ in range(rows)]; s.inv = [[False] * cols for _ in range(rows)]
+        s.blank(); s.sty = ''       # SGR 1, 3, 4 that are on
         s.y = s.x = 0; s.rev = False; s.shown = True; s.alive = True; s.bytes = 0
         s.pid, s.fd = pty.fork()
         if s.pid == 0:
@@ -29,6 +29,7 @@ class Term:
             os.execv(BIN, [BIN] + args)
         fcntl.ioctl(s.fd, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
         s.wait(lambda: '\x00ready' in s.flags(), 5)
+    def blank(s): s.scr, s.inv, s.att = ([[e] * s.cols for _ in range(s.rows)] for e in (' ', False, ''))
     def flags(s): return '\x00ready' if any('Line' in l or ':' in l for l in s.text()[-1:]) else ''
     def text(s): return [''.join(c for c in r if c is not None).rstrip() for r in s.scr]
     def status(s): return s.text()[-1]
@@ -70,8 +71,7 @@ class Term:
                 if s.x: s.scr[s.y][s.x - 1] = (s.scr[s.y][s.x - 1] or '') + c
                 continue
             if s.x + k > s.cols: s.x = s.cols - k
-            s.scr[s.y][s.x] = c; s.inv[s.y][s.x] = s.rev
-            if k == 2: s.scr[s.y][s.x + 1] = None; s.inv[s.y][s.x + 1] = s.rev
+            for i in range(k): s.scr[s.y][s.x + i] = None if i else c; s.inv[s.y][s.x + i] = s.rev; s.att[s.y][s.x + i] = s.sty
             s.x += k
     def csi(s, q, a, f):
         v = [int(x or 0) for x in a.split(';')]
@@ -80,20 +80,20 @@ class Term:
             return
         if f == 'H': s.y, s.x = max(v[0], 1) - 1, (v[1] if len(v) > 1 else 1) - 1
         elif f == 'G': s.x = v[0] - 1
-        elif f == 'K': s.scr[s.y] = [' '] * s.cols; s.inv[s.y] = [False] * s.cols
-        elif f == 'J':
-            for y in range(s.rows): s.scr[y] = [' '] * s.cols; s.inv[y] = [False] * s.cols
+        elif f == 'K': s.scr[s.y] = [' '] * s.cols; s.inv[s.y] = [False] * s.cols; s.att[s.y] = [''] * s.cols
+        elif f == 'J': s.blank()
         elif f == 'm':
             i = 0
             while i < len(v):
                 if v[i] == 38: i += 3; continue
-                if v[i] == 0: s.rev = False
+                if v[i] == 0: s.rev = False; s.sty = ''
+                if v[i] in (1, 3, 4): s.sty += str(v[i])
                 if v[i] == 7: s.rev = True
                 i += 1
         elif f == 'r': s.region = (v[0] - 1, v[1] - 1) if a else (0, s.rows - 1); s.y = s.x = 0
         elif f in 'LM':
             lo, hi = s.region; assert lo <= s.y <= hi, s.y
-            for g, e in (s.scr, ' '), (s.inv, False):
+            for g, e in (s.scr, ' '), (s.inv, False), (s.att, ''):
                 for _ in range(v[0]):
                     del g[s.y if f == 'M' else hi]; g.insert(hi if f == 'M' else s.y, [e] * s.cols)
         elif f == 't': pass
@@ -118,8 +118,7 @@ class Term:
             if cond(): return True
         return False
     def resize(s, rows, cols):
-        s.rows, s.cols = rows, cols
-        s.scr = [[' '] * cols for _ in range(rows)]; s.inv = [[False] * cols for _ in range(rows)]
+        s.rows, s.cols = rows, cols; s.blank()
         fcntl.ioctl(s.fd, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0)); s.pump(.1)
     def code(s, t=5):
         e = time.time() + t
@@ -131,6 +130,9 @@ class Term:
         return 'hangs'
     def selected(s):
         return '\n'.join(''.join(c for c, i in zip(r, v) if i and c) for r, v in zip(s.scr[:-1], s.inv[:-1]) if any(v))
+
+    def styled(s, k):               # pieces of text with this attribute
+        return ''.join(c or '' if k in a else '\n' for r, v in zip(s.scr[:-1], s.att[:-1]) for c, a in [*zip(r, v), ('', '')]).split('\n')
 
 D = tempfile.mkdtemp(prefix='cano-e2e-')
 F = os.path.join(D, 'f.txt')
@@ -250,6 +252,38 @@ def mouse():
     put(''.join(f'{i}\n' for i in range(1, 101))); t = Term([F]); t.keys(m(65, 5, 5), m(65, 5, 5)); eq(t.text()[0].split(), ['7', '7'])
     assert not t.shown; t.keys(m(64, 5, 5), m(64, 5, 5)); assert t.shown; t.keys(QUIT); eq(t.code(), 0)
 @test
+def markdown():
+    p = os.path.join(D, 'a.md')
+    put('# Top *i1*\n**b1** *i2* _i3_ ***bi*** a_b_c `*c*` 2 * 3 * \\*x*\n**b2 *bi2* b3** *i4 **bi3***\n- *i5\n'
+        '[l1](x.md) https://a.b/c_d_e. (http://a.b/f_(g)) [![l2](i.png)](k) [no] (x)\n```\n*c* [c](c)\n```\n', p)
+    t = Term([p], cols=100); got = lambda k: [x for x in t.styled(k) if x]
+    eq(got('1'), ['**b1**', '***bi***', '**b2 *bi2* b3**', '**bi3**'])
+    eq(got('3'), ['*i1*', '*i2*', '_i3_', '***bi***', '*bi2*', '*i4 **bi3***'])
+    eq(got('4'), ['l1', 'x.md', 'https://a.b/c_d_e', 'http://a.b/f_(g)', '![l2](i.png)', 'k'])
+    t.keys(QUIT); eq(t.code(), 0)
+@test
+def links():
+    os.makedirs(os.path.join(D, 'bin'), exist_ok=True); os.makedirs(os.path.join(D, 'sub'), exist_ok=True)
+    x, log, a = os.path.join(D, 'bin/xdg-open'), os.path.join(D, 'opened'), os.path.join(D, 'a.md')
+    put(f'#!/bin/sh\necho "$1" >> {log}\n', x); os.chmod(x, 0o755); put('')
+    put('[w](https://a.b/?q=1&r=2 "title") [h](#über-uns--more) [s](sub/b%20c.md#two) [i](p.png) [n](nix.md) [j](javascript:x) end\n' + 'x\n' * 40 + '## 🚀Über *uns* – more! ##\n', a)
+    put('# One\n[back](../a.md)\n' + 'y\n' * 40 + '# Two\n', os.path.join(D, 'sub/b c.md')); put(b'\x89PNG\0', os.path.join(D, 'p.png'))
+    def opened(): time.sleep(.2); r = get(log).decode().split('\n')[:-1]; put('', log); return r
+    put('', log); t = Term([a], rows=10, cols=130, env={'PATH': os.path.join(D, 'bin') + ':/usr/bin:/bin'})
+    at = lambda s: t.text()[0].index(s) + 1
+    click = lambda x, b=16: t.keys(f'\x1b[<{b};{x};1M', f'\x1b[<{b};{x};1m')
+    assert '^O Open' in t.status(), t.status(); t.keys(ctrl('o')); eq(opened(), ['https://a.b/?q=1&r=2'])
+    click(at('https') + 3); eq(opened(), ['https://a.b/?q=1&r=2']); click(at('[i]') + 1); eq(opened(), [os.path.join(D, 'p.png')])
+    click(at('https') + 3, 0); click(at(' end') + 2); eq(opened(), []); assert '^O' not in t.status(), t.status()
+    click(at('[n]')); assert 'No such file' in t.status(), t.status(); click(at('[j]')); assert 'Not opened' in t.status(), t.status()
+    t.keys(CHOME, 'X'); click(at('[s]')); t.wait(lambda: 'b c.md' in t.status()); eq(t.text()[0].split(), ['43', '#', 'Two']); assert t.shown
+    t.keys(CHOME, DOWN, ctrl('o')); t.wait(lambda: 'a.md ' in t.status()); assert t.text()[0].startswith('  1 [w]'), t.text()[0]     # as on disk
+    t.keys(QUIT); t.wait(lambda: 'b c.md' in t.status()); t.keys(QUIT); t.wait(lambda: 'b c.md' not in t.status())
+    assert t.text()[0].startswith('  1 X[w]') and '*' in t.status(), t.text(); click(at('[h]')); eq(t.text()[0].split()[:3], ['42', '##', '🚀Über'])
+    t.keys(ctrl('o')); assert 'No link' in t.status(), t.status(); t.keys(SAVE, QUIT); eq(t.code(), 0); assert get(a).startswith(b'X[w]'); eq(opened(), [])
+    t = Term(['+#two', os.path.join(D, 'sub/b c.md')]); t.keys('Z', SAVE, QUIT); eq(t.code(), 0); assert b'\nZ# Two' in get(os.path.join(D, 'sub/b c.md'))
+    t = Term([a], env={'PATH': '/nowhere'}); t.keys(RIGHT, RIGHT, ctrl('o')); assert 'xdg-open: ' in t.status(), t.status(); t.keys(QUIT); eq(t.code(), 0)
+@test
 def display():
     put('\ta\x01\xe4b\n'.encode('latin1') + 'wide 漢字 x\n'.encode() + b'0123456789' * 20 + b'\n'); t = Term([F], cols=40)
     s = t.text(); eq(s[0], '  1     a^A\ufffdb'); eq(s[1], '  2 wide 漢字 x'); eq(len(s[2]), 40)
@@ -275,7 +309,7 @@ def small_updates():
 def fuzz():
     ks = [UP, DOWN, RIGHT, LEFT, HOME, END, SR, SL, SD, SEND, CR, CL, CHOME, CEND, DEL, BTAB, UNDO, REDO, COPY, CUT, PASTE, ALL, BS, ESC,
           '\r', '\r', '\t', '\x08', '\x1b[5~', '\x1b[6~', '\x1b[5;2~', '\x1b[1;2A', 'a', 'b ', '"', "'", '/*', '*/', 'ä', '漢', '👍🏽', '👨‍👩‍👧', '#', '(', 'int x = 1;',
-          FIND + 'a\r', FIND + FIND + '\r', FIND + 'zz' + ESC, '\x1b[<65;5;5M', '\x1b[<64;5;5M', '\x1b[200~x\r\n  y\x1b[201~', SAVE, '\x1b[1;3A', '\x1b[99;99;99z', '\x1bOq']
+          FIND + 'a\r', FIND + FIND + '\r', FIND + 'zz' + ESC, '*', '**', '_', '[t](u)', 'http://a.b/c ', '\x1b[<65;5;5M', '\x1b[<64;5;5M', '\x1b[200~x\r\n  y\x1b[201~', SAVE, '\x1b[1;3A', '\x1b[99;99;99z', '\x1bOq']
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     for seed, ext in enumerate(['.c', '.py', '.rs', '.sh', '.md', '.html', '.yml', '.js', '.txt', '.toml', '.css', '.mk']):
         if os.environ.get('SEED', str(seed)) != str(seed): continue
@@ -290,8 +324,8 @@ def fuzz():
                 if k == ESC: t.pump(.05)
             t.pump(.03)
             if i % 10 == 0:         # incremental drawing must equal a full redraw
-                t.settle(); a = ([list(q) for q in t.scr], [list(q) for q in t.inv], t.shown and (t.y, t.x))
-                os.kill(t.pid, signal.SIGWINCH); t.settle(); b = (t.scr, t.inv, t.shown and (t.y, t.x))
+                t.settle(); a = ([list(q) for q in t.scr], [list(q) for q in t.inv], t.shown and (t.y, t.x), [list(q) for q in t.att])
+                os.kill(t.pid, signal.SIGWINCH); t.settle(); b = (t.scr, t.inv, t.shown and (t.y, t.x), t.att)
                 for l, m in zip(a[0], b[0]): eq(l, m, f'seed {seed} step {i}')
                 for y in range(t.rows): eq((y, a[1][y]), (y, b[1][y]), f'seed {seed} step {i} inverse, {a[0][y]}')
                 eq(a[2:], b[2:], f'seed {seed} step {i} cursor')

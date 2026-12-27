@@ -19,6 +19,8 @@ python3 tests/e2e.py ./cano typing     # single test; SEED=N repeats a fuzz run
 - `langs[]` is the highlighter table: names, comment and string marks, flags, keywords. The state
   scan and the colour scan must agree on every line; `tests/model.c` checks that and the text
   buffer against a naive model.
+- A colour byte of the highlighter is a colour plus `LINK`, `BOLD`, `ITALIC`. Links to text files
+  start a second cano on top (`nested()`), so a process still holds one file.
 - `tests/e2e.py` runs the binary in a pty behind a minimal terminal. It rejects escape sequences
   that terminal does not know, so new ones have to be added there.
 

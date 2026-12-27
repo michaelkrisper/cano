@@ -21,6 +21,7 @@
 #include <locale.h>
 #include <poll.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>                  // rename
@@ -28,6 +29,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <sys/xattr.h>
 #include <termios.h>
 #include <time.h>
@@ -404,7 +406,7 @@ static u32 wordl(u32 p) {
 
 // ---- highlighting ----------------------------------------------------------
 
-enum { DEF, COM, STR, NUM, KEY, TYP, FUN, TAG };
+enum { DEF, COM, STR, NUM, KEY, TYP, FUN, TAG, LINK = 8, BOLD = 16, ITALIC = 32 };  // a colour plus styles
 static const char *const sgr[] = { "39", "38;5;245", "32", "33", "35", "36", "34", "34" };
 
 enum {
@@ -588,31 +590,91 @@ static u32 keyend(const char *s, u32 n, u32 b) {
     return 0;
 }
 
+static u32 md_pair(const char *s, u32 n, u32 i, char close) {   // one past the bracket that closes s[i], 0: none
+    int d = 0;
+    for (u32 j = i; j < n && d < 3; j++) {      // the depth limit keeps [[[[... linear
+        if (s[j] == '\\') j++;
+        else if (s[j] == s[i]) d++;
+        else if (s[j] == close && !--d) return j + 1;
+    }
+    return 0;
+}
+
+// A link at i: [text](address "title") or a bare address. Returns its end, 0: none.
+// The address is at ua..ub.
+static u32 md_link(const char *s, u32 n, u32 i, u32 *ua, u32 *ub) {
+    u32 j = i, e;
+    if (s[i] == '[') {
+        if (!(j = md_pair(s, n, i, ']')) || j == n || s[j] != '(' || !(e = md_pair(s, n, j, ')'))) return 0;
+        char stop = s[++j] == '<' ? '>' : ' ';
+        if (stop == '>') j++;
+        for (*ua = j; j + 1 < e && s[j] != stop; ) j++;
+        *ub = j;
+        return e;
+    }
+    if (!has(s, n, i, "https://") && !has(s, n, i, "http://")) return 0;
+    for (int d = 0; j < n && (u8)s[j] > ' ' && !memchr("<>\"`|", s[j], 5); j++)
+        if (s[j] == '(') d++; else if (s[j] == ')' && d-- == 0) break;      // (http://...) but .../a_(b)
+    while (memchr(".,;:!?'*_]", s[j - 1], 10)) j--;
+    *ua = i;
+    *ub = j;
+    return j > i + 8 ? j : 0;
+}
+
+static u32 md_close(const char *s, u32 n, u32 i, u32 r) {   // where the text behind r marks at i ends, 0: nowhere
+    const char *e;
+    for (u32 p = i + r, q; p < n; p += q) {
+        for (q = 0; p + q < n && s[p + q] == s[i]; ) q++;
+        if (q) {
+            if ((q == r || q == 3) && !issp(s[p - 1]) && (s[i] == '*' || p + q == n || !isw(s[p + q]))) return p + q - r;
+        } else if (s[p] == '`' && (e = memchr(s + p + 1, '`', n - p - 1))) q = (u32)(e - s) + 1 - p;
+        else q = s[p] == '\\' ? 2 : 1;
+    }
+    return 0;
+}
+
+static void md_text(const char *s, u32 i, u32 n, int col) {     // col: what surrounds i..n
+    const char *q;
+    int style = col & ~7;
+    for (u32 j, e, r, ua, ub, dead = 0; i < n; i = j) {         // dead: marks that nothing closes any more
+        j = i + 1;
+        if (s[i] == '\\') j++;
+        else if (s[i] == '`') {
+            if (!(q = memchr(s + j, '`', n - j))) continue;
+            j = (u32)(q - s) + 1;
+            paint(i, j, style | STR);
+        } else if (s[i] == '*' || s[i] == '_') {                // *italic* **bold** ***both***
+            while (j < n && s[j] == s[i]) j++;
+            r = j - i;
+            u32 bit = 1u << (r & 3) << (s[i] == '_' ? 4 : 0);
+            if (r > 3 || j == n || issp(s[j]) || dead & bit || (s[i] == '_' && i && isw(s[i - 1]))) continue;
+            if (!(e = md_close(s, n, i, r))) { dead |= bit; continue; }
+            int c = col | (r & 1 ? ITALIC : 0) | (r & 2 ? BOLD : 0);
+            paint(i, j = e + r, c);
+            md_text(s, i + r, e, c);
+        } else if ((e = md_link(s, n, i, &ua, &ub))) {
+            j = e;
+            if (s[i] == '[') {
+                paint(i, j, style | COM);
+                e = ua - (s[ua - 1] == '<' ? 3 : 2);
+                paint(i + 1, e, style | FUN | LINK);
+                md_text(s, i + 1, e, style | FUN | LINK);
+            }
+            paint(ua, ub, style | (s[i] == '[' ? COM : FUN) | LINK);
+        }
+    }
+}
+
 static int hl_md(const char *s, u32 n, int st) {
     u32 b = 0;
     while (b < n && s[b] == ' ') b++;
     if (has(s, n, b, "```") || has(s, n, b, "~~~")) { paint(0, n, STR); return !st; }
     if (st) { paint(0, n, STR); return 1; }
     if (!hc || b == n) return 0;
-    if (s[b] == '#') { paint(0, n, KEY); return 0; }
-    if (s[b] == '>') { paint(0, n, COM); return 0; }
+    int col = s[b] == '#' ? KEY : s[b] == '>' ? COM : DEF;
+    paint(0, n, col);
     if (n - b > 1 && s[b + 1] == ' ' && memchr("-*+", s[b], 3)) paint(b, b + 1, NUM), b++;
-    for (u32 i = b; i < n; i++) {
-        const char *e;
-        if (s[i] == '`' && (e = memchr(s + i + 1, '`', n - i - 1))) {
-            paint(i, (u32)(e - s) + 1, STR);
-            i = (u32)(e - s);
-        } else if (has(s, n, i, "**") && (e = memmem(s + i + 2, n - i - 2, "**", 2))) {
-            paint(i, (u32)(e - s) + 2, TYP);
-            i = (u32)(e - s) + 1;
-        } else if (s[i] == '[' && (e = memmem(s + i, n - i, "](", 2))) {
-            u32 m = (u32)(e - s) + 1;
-            if (!(e = memchr(e, ')', n - m + 1))) continue;
-            paint(i, m, FUN);
-            paint(m, (u32)(e - s) + 1, COM);
-            i = (u32)(e - s);
-        }
-    }
+    md_text(s, b, n, col);
     return 0;
 }
 
@@ -781,6 +843,32 @@ static void states(u32 l) {         // make the state at the start of line l kno
         u32 a = lstart(hv), b = lend(hv);
         *lst(hv + 1) = (u8)hl(span(a, b), b - a, *lst(hv), NULL);
     }
+}
+
+static char *link_at(u32 p) {       // address of the Markdown link at p, NULL: none
+    static str u;
+    if (!lang || !(lang->fl & MD)) return NULL;
+    u32 l = lineof(p), a = lstart(l), n = lend(l) - a, ua, ub;
+    states(l);
+    if (*lst(l) || n > HLMAX) return NULL;
+    const char *s = span(a, a + n), *q;
+    for (u32 i = 0, e; i < n && a + i <= p; i = e) {
+        if ((e = md_link(s, n, i, &ua, &ub))) {
+            if (p >= a + e) continue;
+            u.n = 0;
+            sadd(&u, s + ua, ub - ua);
+            sadd(&u, "", 1);
+            return u.p;
+        }
+        e = i + (s[i] == '\\' ? 2 : 1);
+        if (s[i] == '`' && (q = memchr(s + e, '`', n - e))) e = (u32)(q - s) + 1;
+    }
+    return NULL;
+}
+
+static char *cur_link(void) {       // also right behind it
+    char *u = link_at(cur);
+    return u || !cur || at(cur - 1) == '\n' ? u : link_at(cur - 1);
 }
 
 // ---- file ------------------------------------------------------------------
@@ -1024,6 +1112,14 @@ static void rescue(void) {
 static void on_signal(int s) { if (s == SIGWINCH) resized = 1; else quitsig = s; }
 static void on_crash(int s) { rescue(); raise(s); }     // SA_RESETHAND: the second one kills
 
+static void enter(void) {
+    struct termios t = tty0;
+    cfmakeraw(&t);
+    tcsetattr(0, TCSAFLUSH, &t);
+    raw = 1;
+    sputs(&out, ON);
+}
+
 static void term_init(void) {
     if (tcgetattr(0, &tty0) || !isatty(1)) die("stdin/stdout", "not a terminal");
     struct sigaction sa = { .sa_handler = on_signal };
@@ -1034,11 +1130,7 @@ static void term_init(void) {
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS, &sa, NULL);
     sigaction(SIGABRT, &sa, NULL);
-    struct termios t = tty0;
-    cfmakeraw(&t);
-    tcsetattr(0, TCSAFLUSH, &t);
-    raw = 1;
-    sputs(&out, ON);
+    enter();
 }
 
 // ---- drawing ---------------------------------------------------------------
@@ -1073,7 +1165,10 @@ static int selrange(u32 *a, u32 *b) {
     return *a != *b;
 }
 
-static void set_attr(int a) { fmt(&row, "\033[0;%sm", a == 100 ? "7" : a == 101 ? "31;7" : sgr[a]); }
+static void set_attr(int a) {
+    if (a >= 100) sputs(&row, a == 100 ? "\033[0;7m" : "\033[0;31;7m");
+    else fmt(&row, "\033[0;%s%s%s%sm", a & BOLD ? "1;" : "", a & ITALIC ? "3;" : "", a & LINK ? "4;" : "", sgr[a & 7]);
+}
 
 static void draw_line(u32 l, int here, u32 sa, u32 sb) {
     static u8 *c;
@@ -1146,10 +1241,10 @@ static void flush_row(int r) {
 }
 
 static u32 draw_status(u32 cl) {
-    // All keys are always shown. If the line is short, the last labels go first.
+    // All keys are always shown, ^O only on a link. If the line is short, the last labels go first.
     static const char *const keys[][2] = {
         { " ^S", " Save" }, { " ^Q", " Quit" }, { " ^F", " Find" }, { " ^Z", " Undo" }, { " ^Y", " Redo" },
-        { " ^X", " Cut" }, { " ^C", " Copy" }, { " ^V", " Paste" },
+        { " ^X", " Cut" }, { " ^C", " Copy" }, { " ^V", " Paste" }, { " ^O", " Open" },
     };
     enum { KEYS = sizeof keys / sizeof *keys };
     u32 w = 0, W = (u32)cols, curx = 0;
@@ -1168,7 +1263,7 @@ static u32 draw_status(u32 cl) {
     } else {
         static str right;
         const char *nm = name ? name : "[New]";
-        u32 n = nlines(), need = 2 + 3 * KEYS, k = 0;
+        u32 n = nlines(), nk = KEYS - 1, need = 2 + 3 * nk, k = 0;
         if (width(nm) > W / 3 && strrchr(nm, '/')) nm = strrchr(nm, '/') + 1;
         right.n = 0;
         fmt(&right, "Line %u/%u ", n, n);       // widest, so that the labels stay put
@@ -1177,13 +1272,14 @@ static u32 draw_status(u32 cl) {
         w = 1 + putcells(&row, nm, (u32)strlen(nm), W > 4 ? W - 4 : 0);
         u32 room = W > w + rw + 3 ? W - w - rw - 3 : 0;
         if (modified()) { sputs(&row, " *"); w += 2; }
+        if (need + 3 <= room && cur_link()) { nk++; need += 3; }
         if (msg[0]) {
             sputs(&row, "   ");
             w += 3 + putcells(&row, msg, (u32)strlen(msg), W > w + 3 ? W - w - 3 : 0);
         } else if (need <= room) {
-            for (u32 l; k < KEYS && need + (l = (u32)strlen(keys[k][1])) <= room; k++) need += l;
+            for (u32 l; k < nk && need + (l = (u32)strlen(keys[k][1])) <= room; k++) need += l;
             sputs(&row, "  ");
-            for (u32 i = 0; i < KEYS; i++) { sputs(&row, keys[i][0]); if (i < k) sputs(&row, keys[i][1]); }
+            for (u32 i = 0; i < nk; i++) { sputs(&row, keys[i][0]); if (i < k) sputs(&row, keys[i][1]); }
             w += need;
         }
         right.n = 0;
@@ -1743,6 +1839,110 @@ static void paste(void) {
     } else put(clip.p, (u32)clip.n, OTHER);
 }
 
+static void goto_line(u32 l) {
+    if (l < 1) l = 1;
+    if (l > nlines()) l = nlines();
+    go(lstart(l - 1), 0);
+}
+
+// ---- links -----------------------------------------------------------------
+
+static void heading(const char *id) {   // the one that GitHub gives this id
+    for (u32 l = 0; l < nlines(); l++) {
+        u32 p = lstart(l), e = lend(l);
+        const char *h = id;
+        states(l);
+        while (p < e && at(p) == ' ') p++;
+        if (*lst(l) || p == e || at(p) != '#') continue;
+        while (p < e && (at(p) == '#' || at(p) == ' ')) p++;
+        while (e > p && (at(e - 1) == '#' || at(e - 1) == ' ')) e--;
+        for (u8 c, was = 0; p < e; p++, was = c) {
+            c = (u8)at(p);
+            if (c == 0xe2 || c >= 0xf0) { p += c == 0xe2 ? 2 : 3; continue; }     // dashes, quotes, symbols, emoji
+            if (upper(c, was)) c |= 0x20;
+            else if (c == ' ') c = '-';
+            else if (!isw((char)c) && c != '-') continue;
+            if (c != (u8)*h) break;
+            h++;
+        }
+        if (p >= e && !*h) { go(lstart(l), 0); top = l; return; }
+    }
+    say("No heading #%s", id);
+}
+
+static void unescape(char *s) {     // %20
+    char *w = s;
+    for (; *s; s++) {
+        char h[3] = { s[1], s[1] ? s[2] : 0, 0 }, *e;
+        unsigned long v = strtoul(h, &e, 16);
+        if (*s == '%' && e == h + 2 && v) { *w++ = (char)v; s += 2; } else *w++ = *s;
+    }
+    *w = 0;
+}
+
+static void desktop(char *what) {   // opens it with whatever the desktop has for it
+    posix_spawn_file_actions_t fa;
+    posix_spawnattr_t sa;
+    pid_t pid;
+    while (waitpid(-1, NULL, WNOHANG) > 0) ;    // the ones before
+    posix_spawn_file_actions_init(&fa);
+    for (int fd = 0; fd < 3; fd++) posix_spawn_file_actions_addopen(&fa, fd, "/dev/null", O_RDWR, 0);
+    posix_spawnattr_init(&sa);
+    posix_spawnattr_setflags(&sa, POSIX_SPAWN_SETSID);          // it may outlive the terminal
+    int e = posix_spawnp(&pid, "xdg-open", &fa, &sa, (char *[]){ "xdg-open", what, NULL }, environ);
+    if (e) say("xdg-open: %s", strerror(e)); else say("Opening %s", what);
+    posix_spawn_file_actions_destroy(&fa);
+    posix_spawnattr_destroy(&sa);
+}
+
+static void nested(char *path, const char *id) {    // a second cano on top, ^Q there leads back
+    str at_id = { 0 };
+    pid_t pid;
+    fmt(&at_id, "+#%s", id);
+    sadd(&at_id, "", 1);
+    restore();
+    int e = posix_spawn(&pid, "/proc/self/exe", NULL, NULL, (char *[]){ "cano", at_id.p, "--", path, NULL }, environ);
+    if (!e) while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) ;
+    enter();
+    title();
+    resized = 1;
+    if (e) say("%s: %s", path, strerror(e));
+    free(at_id.p);
+}
+
+static void open_link(char *u) {
+    static str path;
+    static char head[8192];
+    struct stat st = { 0 };
+    size_t k = strspn(u, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-");
+    if (k && u[k] == ':') {
+        if (!strncasecmp(u, "http:", 5) || !strncasecmp(u, "https:", 6) || !strncasecmp(u, "mailto:", 7)) desktop(u);
+        else say("Not opened: %s", u);
+        return;
+    }
+    char *id = strchr(u, '#');
+    if (id) *id++ = 0; else id = "";
+    if (*id) unescape(id);
+    unescape(u);
+    int here = !*u;
+    if (!here) {
+        const char *b = name ? strrchr(name, '/') : NULL;
+        path.n = 0;
+        if (*u != '/') { if (b) sadd(&path, name, (size_t)(b - name) + 1); else sputs(&path, "./"); }
+        sputs(&path, u);
+        sadd(&path, "", 1);
+        int fd = open(path.p, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        if (fd < 0) { say("%s: %s", path.p, strerror(errno)); return; }
+        fstat(fd, &st);
+        ssize_t n = read(fd, head, sizeof head);
+        close(fd);
+        here = !isnew && st.st_dev == disk.st_dev && st.st_ino == disk.st_ino;
+        if (!here && S_ISREG(st.st_mode) && n >= 0 && !memchr(head, 0, (size_t)n)) { nested(path.p, id); return; }
+        if (!here) { desktop(path.p); return; }
+    }
+    if (*id) heading(id); else goto_line(1);
+}
+
 static void mouse(void) {
     static long long last;
     static u32 lastp;
@@ -1752,19 +1952,25 @@ static void mouse(void) {
         if (mb & 1) top = top + 3 < n ? top + 3 : n - 1; else top = top > 3 ? top - 3 : 0;
         return;
     }
-    if (mup) { down = 0; return; }
-    if ((mb & 3) != 0 || (!(mb & 32) && my > rows)) return;
     long x = (long)mx - 1 - gw + (long)left;
     u32 p = l < n ? offat(l, x > 0 ? (u32)x : 0) : len();
+    if (mup) {
+        char *u = down == 2 ? link_at(p) : NULL;
+        down = 0;
+        if (u) open_link(u);
+        return;
+    }
+    if ((mb & 3) != 0 || (!(mb & 32) && my > rows)) return;
     want = -1;
     if (mb & 32) {
-        if (!down) return;
+        if (down != 1) return;
         follow = 1;
         if (p != cur) { if (!sel) { anchor = cur; sel = 1; } cur = p; }
         if (my >= rows && top + 1 < n) top++;
         else if (my <= 1 && top) top--;
         return;
     }
+    if (mb & 16 && link_at(p)) { down = 2; return; }    // Ctrl: opens when released
     long long t = now_ms();
     clicks = t - last < 400 && p == lastp ? clicks % 3 + 1 : 1;
     last = t;
@@ -1784,12 +1990,6 @@ static void mouse(void) {
     }
 }
 
-static void goto_line(u32 l) {
-    if (l < 1) l = 1;
-    if (l > nlines()) l = nlines();
-    go(lstart(l - 1), 0);
-}
-
 static int leave(void) {
     if (!modified()) return 1;
     int r = ask("Save changes? (y)es  (n)o  (Esc) back");
@@ -1799,6 +1999,7 @@ static int leave(void) {
 static int handle(int k) {          // 0: quit
     int m = k & (SHIFT | ALT | CTRL), b = k & ~(SHIFT | ALT | CTRL);
     u32 l = lineof(cur), x, y;
+    char *u;
     if (k == K_NONE) return 1;
     msg = "";
     follow = b != K_MOUSE;
@@ -1840,6 +2041,7 @@ static int handle(int k) {          // 0: quit
     case C('v'): paste(); break;
     case C('a'): anchor = 0; cur = len(); sel = 1; follow = 0; break;
     case C('f'): search(); break;
+    case C('o'): if ((u = cur_link())) open_link(u); else say("No link here"); break;
     }
     return 1;
 }
@@ -1850,12 +2052,16 @@ static int handle(int k) {          // 0: quit
 #endif
 
 int main(int argc, char **argv) {
-    static const char usage[] = "cano [+LINE] [FILE | FILE:LINE]\n", version[] = "cano " VERSION "\n";
+    static const char usage[] = "cano [+LINE | +#HEADING] [FILE | FILE:LINE]\n", version[] = "cano " VERSION "\n";
     u32 line = 0;
     int i = 1;
     if (i < argc && (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help"))) return wall(1, usage, sizeof usage - 1) != 0;
     if (i < argc && !strcmp(argv[i], "--version")) return wall(1, version, sizeof version - 1) != 0;
-    if (i < argc && argv[i][0] == '+') line = (u32)strtoul(argv[i++] + 1, NULL, 10);
+    const char *id = "";
+    if (i < argc && argv[i][0] == '+') {
+        if (argv[i][1] == '#') id = argv[i] + 2; else line = (u32)strtoul(argv[i] + 1, NULL, 10);
+        i++;
+    }
     if (i < argc && !strcmp(argv[i], "--")) i++;
     if (argc - i > 1) { wall(2, usage, sizeof usage - 1); return 2; }
     if (i < argc) {
@@ -1871,6 +2077,7 @@ int main(int argc, char **argv) {
     term_init();
     title();
     if (line) goto_line(line);
+    if (*id && lang) heading(id);
     while (handle(key())) ;
     restore();
     return 0;

@@ -38,9 +38,12 @@ cano +120 file      # or file:120
 | ^A | select all |
 | Tab, Shift+Tab | indent, unindent (selected lines) |
 | Shift+arrows, mouse | select |
+| Ctrl+click, ^O | follow the link (Markdown) |
 
 - Highlights C/C++, Rust, Python, JavaScript/TypeScript, Java, Kotlin, C#, Swift, Go, shell,
   Lua, SQL, HTML/XML, CSS, JSON, YAML, TOML/INI, Markdown, Makefiles, diffs and commit messages.
+- Markdown shows bold, italic and underlined links. A link to a heading jumps there, one to
+  another text file opens it on top (^Q leads back), everything else goes to `xdg-open`.
 - Clipboard: OSC 52 in both directions, so the terminal must support it (tested with foot).
   It should also work under sudo and over ssh, which is not tested yet. If the terminal does
   not answer, ^V pastes what was copied in cano.
@@ -48,7 +51,7 @@ cano +120 file      # or file:120
   are written in place. A file changed by someone else meanwhile is not overwritten
   without asking.
 - If the terminal disappears, unsaved text ends up in `<file>.cano-save`.
-- Left out on purpose: replace, several files, line wrapping, configuration.
+- Left out on purpose: replace, several files side by side, line wrapping, configuration.
 
 ## Speed
 
