@@ -229,7 +229,7 @@ def file_attributes():
 @test
 def outside_change():
     put('a\n'); t = Term([F]); t.keys('x'); put('anders\n'); t.keys(SAVE); assert 'another program' in t.status(), t.status()
-    t.keys('n'); eq(get(), b'anders\n'); t.keys(SAVE, 'y'); eq(get(), b'xa\n'); t.keys(QUIT); eq(t.code(), 0)
+    t.keys('n'); eq(get(), b'anders\n'); t.keys(SAVE, 'y'); t.wait(lambda: 'Saved' in t.status()); eq(get(), b'xa\n'); t.keys(QUIT); eq(t.code(), 0)
 @test
 def quitting():
     edit('a\n', 'x', end=(QUIT, 'n'), want='a\n')
