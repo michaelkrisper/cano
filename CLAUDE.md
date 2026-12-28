@@ -36,13 +36,18 @@ python3 tests/e2e.py ./cano typing     # single test; SEED=N repeats a fuzz run
   Completion (`complete()`, ^Space or a `.`) builds on that: `gather()` collects the names when no key is waiting,
   `members()` lists a type, `find_names()` goes on with the other files, `filter()` runs per key. `draw()` puts `pop` over the text.
   Check changes against real code; clang's `-ast-dump=json` tells the truth for C.
+- The menu: `menus[]`, `choose()` runs it and returns the key of the entry. `bar` is 1 while its row is on the
+  screen (from 10x40 on, not in `go_to()`); rows of the text begin below it, `flush_row()` counts from the top.
+- Colours: set `ground` (a grey behind the text, 0: none), then `style()` or `set_attr()`; `ink()` for the accents,
+  `grey()` for all greys, so that bright themes work. Frames: `box_edge()`, `box_begin()`, `box_end()`.
 - The map: `draw_map()` keeps the cells of 4 lines each in `cells` and sends its rows apart from
   the text (`mapd`). `mapw` is 0 while it is not on the screen.
 - A colour byte of the highlighter is a colour plus `LINK`, `BOLD`, `ITALIC`; `draw()` adds `PAIR` for the
   brackets that `find_pair()` found. Links and
   `^P` start a second cano on top (`nested()`), so a process still holds one file.
 - `tests/e2e.py` runs the binary in a pty behind a minimal terminal. It rejects escape sequences
-  that terminal does not know, so new ones have to be added there.
+  that terminal does not know, so new ones have to be added there. The row of the menu is only in `all`; `scr`, `y` and
+  mouse rows in `keys()` begin with the text.
 
 ## Rules
 
