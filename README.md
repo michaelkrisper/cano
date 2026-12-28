@@ -5,8 +5,8 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 A small, fast console editor with the keys everybody knows: ^S, ^Q, ^C, ^X, ^V, ^Z, ^F,
-Shift+arrows and the mouse. With syntax highlighting, go to definition and a map of the file.
-One C file, nothing but libc.
+Shift+arrows and the mouse. With syntax highlighting, completion, go to definition and a map of
+the file. One C file, nothing but libc.
 
 ![cano editing a C file](docs/screenshot.png)
 
@@ -46,6 +46,7 @@ cano +120 file      # or file:120
 | Shift+arrows, mouse | select |
 | Shift Shift, ^P | go to everything: files, definitions and text below the folder cano was started in |
 | ^O, F12, Ctrl+click | go to the definition of the name, in Markdown follow the link |
+| ^Space | complete the name in front of the cursor; behind `.` `->` `::` the list opens by itself |
 | ^W | wrap long lines on the screen, or not |
 
 - Highlights C/C++, Rust, Python, JavaScript/TypeScript, Java, Kotlin, C#, Swift, Go, shell,
@@ -61,6 +62,9 @@ cano +120 file      # or file:120
   other files of the same language below the folder cano was started in. Of `x.name` it takes the one that
   belongs to the type of `x`, if that is easy to see. If several are equally good there is a list. Esc leads
   back. It goes by the look of the lines and the indentation, not by a parser, so it can be wrong.
+- Completion is there in code only. Behind `x.` it lists the members of the type of `x`, otherwise the names of
+  the file, the keywords and what the other files of the language define. Typing filters: `hwd` finds `how_wide`.
+  Tab or Enter takes the selected name, Esc closes the list. Libraries outside of the folder are not known.
 - Markdown shows bold, italic and underlined links. A link to a heading jumps there, one to
   another text file opens it on top (^Q leads back), everything else goes to `xdg-open`.
 - Lines that are too long are wrapped between words and go on with the same indentation. That is only
