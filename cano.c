@@ -9,6 +9,11 @@
 // Screen: each row is built in memory and sent only if its hash changed. A line that is
 // too long takes several rows (^W). Where they break is worked out when needed, not stored.
 //
+// Menu: the table menus[], the first row of the screen (bar). An entry is just the key it stands for.
+//
+// Colours: the 8 of the terminal for the text, greys and a few others for the rest. The greys are
+// mirrored (grey()) if the terminal says that its background is bright (OSC 11).
+//
 // Map: the file in Braille at the right edge, a dot is a line and 4 columns. The cells
 // are kept until one of their lines changes, scrolling only moves them.
 //
@@ -1194,6 +1199,7 @@ static int save(void) {
 static struct termios tty0;
 static int raw, console;            // console: of Linux, would print the above
 static int kitty;                   // the terminal speaks it
+static int light;                   // its background is bright
 static volatile sig_atomic_t resized = 1, quitsig;
 static str out;                     // goes to the terminal with the next draw
 
@@ -1250,10 +1256,12 @@ static void term_init(void) {
     sigaction(SIGBUS, &sa, NULL);
     sigaction(SIGABRT, &sa, NULL);
     enter();
+    if (!console) sputs(&out, "\033]11;?\033\\");      // which background does it have?
 }
 
 // ---- drawing ---------------------------------------------------------------
 
+static int height, bar;             // rows of the terminal, of the menu above the text
 static int rows, cols, gw;          // text rows, columns, gutter width
 static u32 top, topk, left;         // topk: row of the line top that comes first
 static int follow = 1;              // bring the cursor into view on the next draw
@@ -1301,12 +1309,33 @@ static int selrange(u32 *a, u32 *b) {
 }
 
 enum { SELECTED = 128, ODD, MATCH };
-static const char *under = "", *selsgr = "7";       // background of the text, look of what is selected
+static u32 ground;                  // background of the text: a grey, 0: that of the terminal
+static int hotsel;                  // what is selected is a hit
+
+static u32 grey(u32 n) { return light ? 490 - n : n; }     // 235..255 from dark to bright
+
+enum { PINK, HOT, BLUE, DIM };
+static u32 tone(int t) { static const u8 all[][4] = { { 213, 214, 75, 245 }, { 163, 166, 26, 243 } }; return all[light][t]; }
+
+static void style(const char *s) {
+    sputs(&row, "\033[0");
+    if (ground) fmt(&row, ";48;5;%u", grey(ground));
+    fmt(&row, ";%sm", s);
+}
+
+static void ink(int t) { fmt(&row, "\033[38;5;%um", tone(t)); }
 
 static void set_attr(int a) {
-    if (a >= SELECTED) fmt(&row, "\033[0%s;%sm", a == SELECTED ? "" : under, a == SELECTED ? selsgr : a == ODD ? "31;7" : "1;38;5;214");
-    else if (a < 8) fmt(&row, "\033[0%s;%sm", under, sgr[a]);
-    else fmt(&row, "\033[0%s;%s%s%s%s%sm", under, a & PAIR ? "1;48;5;241;" : "", a & BOLD ? "1;" : "", a & ITALIC ? "3;" : "", a & LINK ? "4;" : "", sgr[a & 7]);
+    if (a == SELECTED) { if (hotsel) fmt(&row, "\033[0;1;38;5;%u;7m", tone(HOT)); else sputs(&row, "\033[0;7m"); }
+    else if (a == ODD) style("31;7");
+    else if (a == MATCH) { style("1"); ink(HOT); }
+    else {
+        style(sgr[a & 7]);
+        if (a & PAIR) fmt(&row, "\033[1;48;5;%um", grey(241));
+        if (a & BOLD) sputs(&row, "\033[1m");
+        if (a & ITALIC) sputs(&row, "\033[3m");
+        if (a & LINK) sputs(&row, "\033[4m");
+    }
 }
 
 static void draw_text(const char *s, u32 n, const struct vrow *v, const u8 *c, u32 sa, u32 sb) {    // c: colours or NULL, sa..sb: selected
@@ -1372,7 +1401,7 @@ static void flush_row(int r) {
     }
     if (rowh[r] != h) {
         rowh[r] = h;
-        fmt(&out, "\033[%u;1H\033[0m\033[%uX", (u32)r + 1, (u32)(r < rows ? cols - mapw : cols));     // not the map
+        fmt(&out, "\033[%u;1H\033[0m\033[%uX", (u32)r + 1, (u32)(r >= bar && r < bar + rows ? cols - mapw : cols));   // not the map
         sadd(&out, row.p, row.n);
     }
     row.n = 0;
@@ -1383,7 +1412,7 @@ static void set_map(int w) {
     mapw = w;
     d0 = 0;
     d1 = UINT32_MAX;
-    memset(rowh, 0xff, sizeof *rowh * (size_t)rows);    // 0 would be an empty row
+    memset(rowh, 0xff, sizeof *rowh * (size_t)height);  // 0 would be an empty row
     memset(mapd, 0, sizeof *mapd * (size_t)rows);
 }
 
@@ -1429,10 +1458,14 @@ static void draw_map(u32 n) {
         }
         if (mapd[r] == as) continue;
         mapd[r] = as;
-        fmt(&out, "\033[%u;%uH\033[0m %s", r + 1, (u32)(cols - mapw) + 1, on ? "\033[48;5;238m" : "");
+        fmt(&out, "\033[%u;%uH\033[0m ", r + 1 + (u32)bar, (u32)(cols - mapw) + 1);
+        if (on) fmt(&out, "\033[48;5;%um", grey(238));
         for (u32 x = 0; x < MAPW; x++) {
             u8 d = m->dots[x], c = m->col[x];
-            if (d && c != was) fmt(&out, "\033[%sm", c == DEF ? on ? "38;5;252" : "38;5;245" : c == COM ? on ? "38;5;246" : "38;5;240" : sgr[c]);
+            if (d && c != was) {
+                if (c > COM) fmt(&out, "\033[%sm", sgr[c]);
+                else fmt(&out, "\033[38;5;%um", grey(c == DEF ? on ? 252 : 245 : on ? 246 : 240));
+            }
             if (d) { was = c; sadd(&out, (char[]){ '\xe2', (char)(0xa0 | d >> 6), (char)(0x80 | (d & 63)) }, 3); }
             else sputs(&out, " ");
         }
@@ -1448,12 +1481,15 @@ static u32 draw_status(u32 cl) {
     };
     enum { KEYS = sizeof keys / sizeof *keys };
     u32 w = 0, W = (u32)cols, curx = 0;
-    sputs(&row, "\033[0;7m");
+    ground = 236;
+    style("1");
+    ink(PINK);
     if (pr) {
         w = putcells(&row, prlabel, (u32)strlen(prlabel), W);
+        style("39");
         w += puttail(&row, pr->p, (u32)pr->n, W > w ? W - w - 1 : 0);
         curx = w + 1;
-        if (msg[0] && w + width(msg) + 4 < W) { sputs(&row, "   "); w += 3 + putcells(&row, msg, (u32)strlen(msg), W); }
+        if (msg[0] && w + width(msg) + 4 < W) { sputs(&row, "   "); ink(DIM); w += 3 + putcells(&row, msg, (u32)strlen(msg), W); }
     } else {
         static str right;
         const char *nm = name ? name : "[New]";
@@ -1462,21 +1498,25 @@ static u32 draw_status(u32 cl) {
         right.n = 0;
         fmt(&right, "Line %u/%u ", n, n);       // widest, so that the labels stay put
         u32 rw = (u32)right.n;
-        sputs(&row, " ");
+        sputs(&row, "▌\033[39m");
         w = 1 + putcells(&row, nm, (u32)strlen(nm), W > 4 ? W - 4 : 0);
         u32 room = W > w + rw + 3 ? W - w - rw - 3 : 0;
-        if (modified()) { sputs(&row, " *"); w += 2; }
+        if (modified()) { ink(HOT); sputs(&row, console ? " *" : " ●"); w += 2; }
+        style("39");
         u32 last = KEYS - 4, prog = (u32)code(), more = prog ? 3 : cur_link() != NULL;
         if (need + 3 * more <= room) { nk += more; need += 3 * more; }
         if (msg[0]) {
             sputs(&row, "   ");
+            ink(HOT);
             w += 3 + putcells(&row, msg, (u32)strlen(msg), W > w + 3 ? W - w - 3 : 0);
         } else if (need <= room) {
             for (u32 l; k < nk && need + (l = (u32)strlen(keys[k < last ? k : k + prog][1])) <= room; k++) need += l;
             sputs(&row, "  ");
             for (u32 i = 0; i < nk; i++) {
                 const char *const *key = keys[i < last ? i : i + prog];
+                ink(BLUE);
                 sputs(&row, kitty && key[0][2] == 'P' ? " ⇧⇧" : key[0]);
+                ink(DIM);
                 if (i < k) sputs(&row, key[1]);
             }
             w += need;
@@ -1484,6 +1524,7 @@ static u32 draw_status(u32 cl) {
         right.n = 0;
         fmt(&right, "Line %u/%u ", cl + 1, n);
         rw = (u32)right.n;
+        style("39");
         if (w + rw + 1 <= W) {
             for (; w + rw < W; w++) sputs(&row, " ");
             sadd(&row, right.p, right.n);
@@ -1491,7 +1532,130 @@ static u32 draw_status(u32 cl) {
         }
     }
     for (; w < W; w++) sputs(&row, " ");
+    ground = 0;
     return curx;
+}
+
+static void hue(u32 x, u32 w) {     // colour of a frame of this width in column x
+    static const u8 ramp[][7] = { { 213, 177, 141, 105, 75, 81, 87 }, { 163, 127, 91, 57, 26, 25, 31 } };
+    fmt(&row, "\033[0;38;5;%um", (u32)ramp[light][x * 7 / w]);
+}
+
+static const char *corner(int which, int right) {       // which: 0 top, 1 between, 2 bottom
+    static const char *const all[][3] = { { "╭", "├", "╰" }, { "╮", "┤", "╯" }, { "┌", "├", "└" }, { "┐", "┤", "┘" } };
+    return all[2 * console + right][which];
+}
+
+static void put_line(u32 x, u32 end, u32 w) {
+    for (u32 was = 7; x < end; x++) {
+        if (x * 7 / w != was) hue(x, w);
+        was = x * 7 / w;
+        sputs(&row, "─");
+    }
+}
+
+static void side(u32 x, int thick) {
+    fmt(&row, "\033[%uG", x + 1);
+    hue(x, (u32)cols);
+    sputs(&row, thick ? "┃" : "│");
+}
+
+static void box_edge(u32 x, u32 w, int which) {
+    fmt(&row, "\033[%uG", x + 1);
+    hue(0, w);
+    sputs(&row, corner(which, 0));
+    put_line(1, w - 1, w);
+    hue(w - 1, w);
+    sputs(&row, corner(which, 1));
+}
+
+static void box_begin(u32 x, u32 w, int on) {      // a row of a box up to the text, on: selected
+    fmt(&row, "\033[%uG", x + 1);
+    hue(0, w);
+    sputs(&row, "│");
+    ground = on ? 237 : 0;
+    style("39");
+    ink(PINK);
+    sputs(&row, on ? "▌\033[39m" : " \033[39m");
+    ground = 0;
+}
+
+static void box_end(u32 w, int thick) { hue(w - 1, w); sputs(&row, thick ? "┃" : "│"); }
+
+#define C(x) ((x) & 31)
+
+// The menu has nothing that has no key, it is there to find it. & is in front of the letter that chooses.
+enum { FILE_, EDIT, SEARCH, CODE, VIEW, MENUS, ENTRIES = 7 };
+static const struct entry { const char *name, *key; int k; } menus[MENUS][ENTRIES] = {      // the first one is the title
+    { { "&File", "", 0 }, { "&Save", "^S", C('s') }, { "&Quit", "^Q", C('q') } },
+    { { "&Edit", "", 0 }, { "&Undo", "^Z", C('z') }, { "&Redo", "^Y", C('y') }, { "Cu&t", "^X", C('x') }, { "&Copy", "^C", C('c') }, { "&Paste", "^V", C('v') }, { "Select &all", "^A", C('a') } },
+    { { "&Search", "", 0 }, { "&Find", "^F", C('f') }, { "Go to &line", "^G", C('g') }, { "&Go to everything", "^P", C('p') }, { "F&ollow link", "^O", C('o') } },
+    { { "&Code", "", 0 }, { "&Definition", "^O", C('o') }, { "&Usages", "^U", C('u') }, { "&Complete", "^␣", C(' ') } },
+    { { "&View", "", 0 }, { "&Wrap long lines", "^W", C('w') } },
+};
+static int menu = -1, entry;        // the open one and what is selected in it
+
+static int offered(int m, int i) {
+    const struct entry *e = &menus[m][i];
+    return i < ENTRIES && e->name && (m == CODE ? code() : e->k != C('o') || (lang && lang->fl & MD));
+}
+
+static u32 title_at(int m) { u32 x = 0; while (m--) if (offered(m, 0)) x += (u32)strlen(menus[m][0].name) + 1; return x; }
+
+static void put_label(const char *s) {
+    for (; *s; s++) {
+        int key = *s == '&';
+        s += key;
+        if (key) sputs(&row, "\033[4m");
+        sadd(&row, s, 1);
+        if (key) sputs(&row, "\033[24m");
+    }
+}
+
+static void draw_bar(void) {
+    ground = 236;
+    for (int m = 0; m < MENUS; m++) {
+        if (!offered(m, 0)) continue;
+        ground = m == menu ? 240 : 236;
+        style(m == menu ? "1" : "39");
+        sputs(&row, " ");
+        put_label(menus[m][0].name);
+        sputs(&row, " ");
+    }
+    ground = 236;
+    style("39");
+    for (u32 x = title_at(MENUS); x < (u32)cols; x++) sputs(&row, " ");
+    ground = 0;
+}
+
+static u32 entries(int m) { u32 n = 0; for (int i = 1; i < ENTRIES; i++) n += (u32)offered(m, i); return n; }
+
+static int nth_entry(u32 r) {       // of the open menu, 0: there is none
+    for (int i = 1; i < ENTRIES; i++) if (offered(menu, i) && !r--) return i;
+    return 0;
+}
+
+static u32 menu_box(u32 *x) {       // width of the open menu with its frame and where it begins
+    u32 w = 0, l;
+    for (int i = 1; i < ENTRIES; i++) if (offered(menu, i) && (l = (u32)strlen(menus[menu][i].name)) > w) w = l;
+    w += 10;
+    *x = title_at(menu);
+    if (*x + w > (u32)(cols - mapw)) *x = (u32)(cols - mapw) - w;
+    return w;
+}
+
+static void draw_entry(u32 r) {     // or the edge above or below them
+    u32 x, w = menu_box(&x);
+    int i = r ? nth_entry(r - 1) : 0;
+    const struct entry *e = &menus[menu][i];
+    if (!i) { box_edge(x, w, r ? 2 : 0); return; }
+    box_begin(x, w, i == entry);
+    fmt(&row, "%s ", e->k != C('w') || !wrap ? " " : console ? "x" : "✓");
+    put_label(e->name);
+    for (u32 n = (u32)strlen(e->name) + 7; n < w; n++) sputs(&row, " ");
+    ink(DIM);
+    fmt(&row, "%s ", e->key);
+    box_end(w, 0);
 }
 
 static int listing;                 // ^P: hits instead of the text
@@ -1529,29 +1693,39 @@ static void find_pair(u32 cl) {     // looks only at what is on the screen
 }
 
 #define POPN 100
-static struct { u32 from, n, pick, top, row, rows, x, w; int moved, asked; u32 id[POPN]; } pop;    // completion: what fits, n = 0: not on the screen
+static struct { u32 from, n, pick, top, row, rows, x, w; int moved, asked, box; u32 id[POPN]; } pop;   // completion: what fits, n = 0: not on the screen. box: is there room for a frame around it?
 static void draw_name(u32 r);
 
 static void draw(void) {
     static u32 ptop, ptopk, pleft, pcl, pmate;      // as drawn last time
-    static int pgw, pmarked;
+    static int pgw, pmarked, pmenu;
     int all = resized;
     if (resized) {
         struct winsize ws;
         resized = 0;
         if (ioctl(1, TIOCGWINSZ, &ws) || !ws.ws_col || !ws.ws_row) ws = (struct winsize){ .ws_row = 24, .ws_col = 80 };
-        rows = ws.ws_row > 1 ? ws.ws_row - 1 : 1;
+        height = ws.ws_row > 1 ? ws.ws_row : 2;
         cols = ws.ws_col;
-        rowh = grow(rowh, sizeof *rowh * (size_t)(rows + 1));
-        shown = grow(shown, sizeof *shown * (size_t)rows);
-        mapd = grow(mapd, sizeof *mapd * (size_t)rows);
-        cells = grow(cells, sizeof *cells * (size_t)rows);
+        rowh = grow(rowh, sizeof *rowh * (size_t)height);
+        shown = grow(shown, sizeof *shown * (size_t)height);
+        mapd = grow(mapd, sizeof *mapd * (size_t)height);
+        cells = grow(cells, sizeof *cells * (size_t)height);
         d0 = 0;
         d1 = UINT32_MAX;
-        memset(rowh, 0, sizeof *rowh * (size_t)(rows + 1));
-        memset(mapd, 0, sizeof *mapd * (size_t)rows);
+        memset(rowh, 0, sizeof *rowh * (size_t)height);
+        memset(mapd, 0, sizeof *mapd * (size_t)height);
         sputs(&out, "\033[2J");
     }
+    int above_ = !listing && height >= ENTRIES + 3 && cols >= 40;
+    if (above_ != bar) {                // all rows move
+        bar = above_;
+        all = 1;
+        d0 = 0;
+        d1 = UINT32_MAX;
+        memset(rowh, 0xff, sizeof *rowh * (size_t)height);
+        memset(mapd, 0, sizeof *mapd * (size_t)height);
+    }
+    rows = height - 1 - bar;
     if (listing) { set_map(0); draw_hits(); return; }
     u32 n = nlines(), cl = lineof(cur), cc = colat(cl, cur), sa, sb;
     gw = 4;
@@ -1584,11 +1758,11 @@ static void draw(void) {
     u32 by = fwd ? apart(ptop, ptopk, top, topk, R) : apart(top, topk, ptop, ptopk, R);
     if (by && by < R && !all && left == pleft && gw == pgw) {       // let the terminal move the rows that stay
         u32 keep = R - by, from = fwd ? by : 0, to = by - from;
-        fmt(&out, "\033[0m\033[1;%ur\033[1;1H\033[%u%s\033[r", R, by, from ? "M" : "L");
-        memmove(rowh + to, rowh + from, keep * sizeof *rowh);
+        fmt(&out, "\033[0m\033[%u;%ur\033[%u;1H\033[%u%s\033[r", (u32)bar + 1, (u32)bar + R, (u32)bar + 1, by, from ? "M" : "L");
+        memmove(rowh + bar + to, rowh + bar + from, keep * sizeof *rowh);
         memmove(mapd + to, mapd + from, keep * sizeof *mapd);
         memmove(shown + to, shown + from, keep * sizeof *shown);
-        memset(rowh + (from ? keep : 0), 0, by * sizeof *rowh);
+        memset(rowh + bar + (from ? keep : 0), 0, by * sizeof *rowh);
         memset(mapd + (from ? keep : 0), 0, by * sizeof *mapd);
         memset(shown + (from ? keep : 0), 0xff, by * sizeof *shown);        // no line, so they are drawn
     }
@@ -1597,18 +1771,26 @@ static void draw(void) {
     u32 mate = pair[0] != pair[1] ? lineof(pair[1]) : cl;
     u32 cy = R;                         // row of the cursor
     pop.rows = 0;
+    pop.box = 0;
     if (pop.n) {                        // below the cursor or above it, where there is more room
         u32 y = apart(top, topk, cl, cv.k, R), below = y < R ? R - y - 1 : 0, c = colat(cl, pop.from), h = pop.n < 8 ? pop.n : 8;
-        int up = h > below && y > below;
-        pop.rows = h < (up ? y : below) ? h : up ? y : below;
-        pop.row = up ? y - pop.rows : y + 1;
-        if (pop.w > W) pop.w = W;
+        int up = h + 2 > below && y > below;
+        u32 room = up ? y : below, box = room > 3 && W > 8;
+        pop.box = (int)box;
+        room -= 2 * box;
+        pop.rows = h < room ? h : room;
+        pop.row = up ? y - pop.rows - box : y + 1 + box;
+        if (pop.w > W - 2 * box) pop.w = W - 2 * box;
         c = c > cv.c0 + left + 1 ? c - cv.c0 - left - 1 : 0;
-        pop.x = (u32)gw + (c + pop.w > W ? W - pop.w : c);
+        if (c < box) c = box;
+        pop.x = (u32)gw + (c + pop.w + box > W ? W - pop.w - box : c);
         if (pop.pick < pop.top) pop.top = pop.pick;
         if (pop.pick >= pop.top + pop.rows) pop.top = pop.pick - pop.rows + 1;
         if (pop.top + pop.rows > pop.n) pop.top = pop.n - pop.rows;
     }
+    if (bar && (all || menu != pmenu)) { draw_bar(); flush_row(0); }
+    pmenu = menu;
+    u32 drop = menu < 0 ? 0 : entries(menu) + 2;
     for (u32 l = top, r = 0; r < R; l++) {
         int stay = same && (l < d0 || l > d1) && l != cl && l != pcl && l != mate && l != pmate;
         u32 a = 0, ln = 0;
@@ -1626,20 +1808,31 @@ static void draw(void) {
         }
         for (;;) {
             if (l == cl && v.k == cv.k) cy = r;
-            int over = r - pop.row < pop.rows;
+            u32 at = r + (u32)pop.box - pop.row;        // row of the box
+            int over = (pop.rows && at < pop.rows + 2 * (u32)pop.box) || r < drop;
             if (!stay || over || shown[r].l != l || shown[r].k != v.k || shown[r].st != st) {
                 shown[r].l = l; shown[r].k = v.k; shown[r].st = st;
                 if (l < n) {
-                    if (gw && !v.k) fmt(&row, "\033[%sm%*u \033[0m", l == cl ? "0" : "38;5;240", (u32)gw - 1, l + 1);
-                    else for (int i = 0; i < gw; i++) sputs(&row, " ");
+                    if (l == cl && !marked && !console) {
+                        ground = 235;
+                        style("39");
+                        fmt(&row, "\033[%uX", (u32)gw + W);
+                    }
+                    if (gw && !v.k) {
+                        if (l == cl) sputs(&row, "\033[1m");
+                        fmt(&row, "\033[38;5;%um%*u ", l == cl ? tone(HOT) : grey(240), (u32)gw - 1, l + 1);
+                        style("39");
+                    } else for (int i = 0; i < gw; i++) sputs(&row, " ");
                     if (lang && !c) {
                         c = colours(l, s, ln);
                         for (int i = 0; i < 2 && pair[0] != pair[1]; i++) if (pair[i] >= a && pair[i] < a + ln) c[pair[i] - a] |= PAIR;
                     }
                     draw_text(s, ln, &v, c, sa > a ? sa - a : 0, sb > a ? sb - a : 0);
+                    ground = 0;
                 }
-                if (over) { draw_name(r - pop.row); shown[r].l = UINT32_MAX; }     // draw it again next time
-                flush_row((int)r);
+                if (r < drop) draw_entry(r); else if (over) draw_name(at);
+                if (over) shown[r].l = UINT32_MAX;      // draw it again next time
+                flush_row(bar + (int)r);
             }
             if (++r == R || v.e == ln) break;
             next_row(s, ln, &v);
@@ -1650,11 +1843,11 @@ static void draw(void) {
     d0 = UINT32_MAX;
     d1 = 0;
     u32 px = draw_status(cl);
-    flush_row(rows);
-    if (pr) fmt(&out, "\033[0m\033[%u;%uH\033[?25h", R + 1, px);
-    else if (cy < R && cc >= left && (wrap || cc < left + W)) {
+    flush_row(bar + rows);
+    if (pr) fmt(&out, "\033[0m\033[%u;%uH\033[?25h", (u32)bar + R + 1, px);
+    else if (menu < 0 && cy < R && cc >= left && (wrap || cc < left + W)) {
         u32 cx = cc - cv.c0 - left;     // behind a blank in the last column it stays on that
-        fmt(&out, "\033[0m\033[%u;%uH\033[?25h", cy + 1, (u32)gw + (cx < W ? cx : W - 1) + 1);
+        fmt(&out, "\033[0m\033[%u;%uH\033[?25h", (u32)bar + cy + 1, (u32)gw + (cx < W ? cx : W - 1) + 1);
     }
     sputs(&out, "\033[?2026l");
     wall(1, out.p, out.n);
@@ -1672,10 +1865,9 @@ static void title(void) {
 
 enum {
     K_NONE = 0x200000, K_MORE, K_TEXT, K_PASTE, K_MOUSE, K_ESC, K_UP, K_DOWN, K_RIGHT, K_LEFT,
-    K_HOME, K_END, K_PGUP, K_PGDN, K_DEL, K_BTAB,
+    K_HOME, K_END, K_PGUP, K_PGDN, K_DEL, K_BTAB, K_F10,
     SHIFT = 1 << 24, ALT = 1 << 25, CTRL = 1 << 26,
 };
-#define C(x) ((x) & 31)
 
 static str in;
 static size_t ipos, scanned;        // scanned: how far a missing terminator was looked for
@@ -1728,7 +1920,8 @@ static int kitty_key(int v[4][3]) { // key:shifted:base ; modifiers:event ; text
         if (c > 127) c = v[0][2];           // the same key on a Latin layout
         return (c >= 'a' && c <= 'z') || c == ' ' ? C(c) : K_NONE;
     }
-    if (m & 6) return K_NONE;
+    if (m & 2 && c > 127) c = v[0][2];
+    if (m & 6) return m & 4 || c <= 32 || c > 126 ? K_NONE : ALT | c;
     if (!v[2][0] && c >= 32 && (c < 57344 || c > 63743)) v[2][0] = m & 1 && v[0][1] ? v[0][1] : c;
     kt = text;
     kn = 0;
@@ -1777,10 +1970,20 @@ static int parse(void) {
         }
         return K_NONE;
     }
-    if (!memcmp(p, "\033]52;", n < 5 ? n : 5)) {     // the clipboard, but too late. Alt+] begins like that
+    int colour = !memcmp(p, "\033]11;", n < 5 ? n : 5);
+    if (colour || !memcmp(p, "\033]52;", n < 5 ? n : 5)) {      // or the clipboard, but too late. Alt+] begins like that
         size_t i = scanned > 2 ? scanned : 2;
         while (i < n && p[i] != 7 && !(p[i] == 0x1b && i + 1 < n && p[i + 1] == '\\')) i++;
         if (i == n) { scanned = n - 1; return K_MORE; }
+        const char *x = colour ? memmem(p, i, "rgb:", 4) : NULL;       // rgb:ffff/ffff/ffff
+        if (x) {
+            int sum = 0, was = light;
+            x += 3;
+            for (int k = 0; k < 3 && x && p + i - x > 2; k++, x = memchr(x + 1, '/', (size_t)(p + i - x - 1)))
+                sum += (k == 1 ? 5 : k ? 1 : 2) * (((x[1] & 15) + (x[1] > '9' ? 9 : 0)) * 16 + (x[2] & 15) + (x[2] > '9' ? 9 : 0));
+            light = sum > 1020;
+            if (light != was) resized = 1;      // draw everything again
+        }
         ipos += i + (p[i] == 7 ? 1 : 2);
         return K_NONE;
     }
@@ -1836,6 +2039,7 @@ static int parse(void) {
         case 3: r = K_DEL; break;
         case 5: r = K_PGUP; break;
         case 6: r = K_PGDN; break;
+        case 21: return K_F10;
         case 24: return m & 1 ? C('u') : C('o');    // F12
         }
     }
@@ -2220,6 +2424,31 @@ static void goto_line(u32 l) {
     if (l < 1) l = 1;
     if (l > nlines()) l = nlines();
     go(lstart(l - 1), 0);
+}
+
+static void ask_line(void) {        // the text follows while the number is typed
+    static str s;
+    u32 cur0 = cur, a0 = anchor;
+    int s0 = sel;
+    s.n = 0;
+    pr = &s;
+    prlabel = "Go to line: ";
+    say("1 to %u  Enter Done  Esc Cancel", nlines());
+    for (;;) {
+        int k = key();
+        u32 n = 0;
+        if (k == '\r' || k == '\n') break;
+        int end = k == K_ESC || k == C('q') || k == C('c');
+        if (end) s.n = 0;
+        else if (!prkey(k)) continue;
+        for (u32 i = 0; i < s.n && n < 9; i++) if (s.p[i] >= '0' && s.p[i] <= '9') s.p[n++] = s.p[i];
+        s.n = n;
+        if (n) { sadd(&s, "", 1); s.n = n; goto_line((u32)strtoul(s.p, NULL, 10)); }
+        else { cur = cur0; anchor = a0; sel = s0; follow = 1; }
+        if (end) break;
+    }
+    pr = NULL;
+    msg = "";
 }
 
 // ---- links -----------------------------------------------------------------
@@ -3060,41 +3289,26 @@ static u32 hit_line(const struct hit *h) {
 
 // The view from top to bottom: what is looked for, the hits, the place of the selected one.
 
-static void hue(u32 x) {            // colour of the frame in column x
-    static const u8 ramp[] = { 213, 177, 141, 105, 75, 81, 87 };
-    fmt(&row, "\033[0;38;5;%um", (u32)ramp[x * sizeof ramp / (u32)cols]);
-}
-
-static void side(u32 x, int thick) {
-    fmt(&row, "\033[%uG", x + 1);
-    hue(x);
-    sputs(&row, thick ? "┃" : "│");
-}
-
 static void draw_rule(int r, int which, const char *title, const char *right) {     // which: 0 top, 1 between, 2 bottom
-    static const char *const ends[][3] = { { "╭", "├", "╰" }, { "╮", "┤", "╯" }, { "┌", "├", "└" }, { "┐", "┤", "┘" } };
     const char *base = strrchr(title, '/');
     u32 rw = *right ? width(right) + 2 : 0, end = (u32)cols - 2 - rw, x = 2, n = base ? (u32)(base - title) + 1 : 0;
-    hue(0);
-    sputs(&row, ends[2 * console][which]);
+    hue(0, (u32)cols);
+    sputs(&row, corner(which, 0));
     sputs(&row, "─");
     if (*title && end > 12) {
-        sputs(&row, "\033[0;38;5;245m ");
+        style("39");
+        ink(DIM);
+        sputs(&row, " ");
         x += 2 + puttail(&row, title, n, end - 10);
         sputs(&row, "\033[0;1m");
         x += putcells(&row, title + n, (u32)strlen(title + n), end - x);
         sputs(&row, " ");
     }
-    for (u32 was = 0; x < end; x++) {
-        u32 step = x * 7 / (u32)cols;
-        if (!was || step != was) hue(x);
-        was = step;
-        sputs(&row, "─");
-    }
-    if (rw) { sputs(&row, "\033[0;38;5;245m "); sputs(&row, right); sputs(&row, " "); }
-    hue((u32)cols - 1);
+    put_line(x, end, (u32)cols);
+    if (rw) { style("39"); ink(DIM); fmt(&row, " %s ", right); }
+    hue((u32)cols - 1, (u32)cols);
     sputs(&row, "─");
-    sputs(&row, ends[2 * console + 1][which]);
+    sputs(&row, corner(which, 1));
     flush_row(r);
 }
 
@@ -3128,8 +3342,10 @@ static void draw_hit(const struct hit *h, int on, u32 W) {     // what was found
     }
     for (u32 i = 0; i < n; i++) if (i && ((u8)s[i] & 0xc0) == 0x80) c[i] = c[i - 1]; else if (mark[i]) c[i] = MATCH;
     u32 lw = W < 24 ? 0 : puttail(&end, where.p, (u32)where.n, W / 2), room = W > lw + 7 ? W - lw - 7 : 0, w = 0;
-    under = on ? ";48;5;237" : "";
-    fmt(&row, "\033[0%s;38;5;213m%s \033[38;5;%sm%s ", under, on ? "▌" : " ", tint[h->kind], icons[console][h->kind]);
+    ground = on ? 237 : 0;
+    style("39");
+    ink(PINK);
+    fmt(&row, "%s \033[38;5;%sm%s ", on ? "▌" : " ", tint[h->kind], icons[console][h->kind]);
     for (u32 i = 0, j; i < n && w < room; i = j) {
         char ch = s[i] == '\t' ? ' ' : s[i];
         for (j = i + 1; j < n && s[i] != '\t' && s[j] != '\t' && c[j] == c[i]; ) j++;
@@ -3138,11 +3354,12 @@ static void draw_hit(const struct hit *h, int on, u32 W) {     // what was found
         w += got;
         if (!got && j - i > 1) break;
     }
-    fmt(&row, "\033[0%s;38;5;245m", under);
+    style("39");
+    ink(DIM);
     for (w += 4; w + lw + 1 < W; w++) sputs(&row, " ");
     sadd(&row, end.p, end.n);
     if (W > 4) sputs(&row, " ");
-    under = "";
+    ground = 0;
 }
 
 static void draw_preview(const struct hit *h, int from) {       // the lines around a hit, in rows from..rows
@@ -3164,7 +3381,7 @@ static void draw_preview(const struct hit *h, int from) {       // the lines aro
     for (u32 i = 0; i < sb; ) i = adv(hl0, (u32)(e - hl0), i, &col);
     left = col > tw ? col - tw / 2 : 0;         // a match far to the right
     set_lang(lang_for(path));
-    selsgr = "1;38;5;214;7";
+    hotsel = 1;
     int st = 0;
     if (lang && multi)                          // comments and strings that are still open; far enough back will do
         for (const char *s = p - t > 1 << 18 ? bol(t, p - (1 << 18)) : t; s < p; s = q + 1) {
@@ -3182,14 +3399,16 @@ static void draw_preview(const struct hit *h, int from) {       // the lines aro
             if (n >= ccap) c = grow(c, ccap = n + n / 2 + 256);
             if (lang) st = hl(p, n, st, c);
             if (here) {
-                under = ";48;5;236";
-                fmt(&row, "\033[0%sm", under);
+                ground = 236;
+                style("39");
                 for (int i = 2; i < cols; i++) sputs(&row, " ");
                 sputs(&row, "\033[2G");
             }
-            fmt(&row, "\033[0%s;%sm%*u  \033[0%sm", under, here ? "1;38;5;214" : "38;5;240", (u32)gw - 3, l, under);
+            style(here ? "1" : "39");
+            fmt(&row, "\033[38;5;%um%*u  ", here ? tone(HOT) : grey(240), (u32)gw - 3, l);
+            style("39");
             draw_text(p, n, &(struct vrow){ .e = n }, lang ? c : NULL, l == line ? sa : 0, l == line ? sb : 0);
-            under = "";
+            ground = 0;
             p = q + 1;
         }
         side((u32)cols - 1, 0);
@@ -3197,7 +3416,7 @@ static void draw_preview(const struct hit *h, int from) {       // the lines aro
     }
     left = was;
     tw = tw0;
-    selsgr = "7";
+    hotsel = 0;
 }
 
 static void draw_hits(void) {
@@ -3220,11 +3439,13 @@ static void draw_hits(void) {
         sadd(&t, "", 1);
         draw_rule(0, 0, t.p, "");
         side(0, 0);
-        fmt(&row, "\033[0;1;38;5;213m %s \033[0;1m", console ? ">" : "❯");
+        style("1");
+        ink(PINK);
+        fmt(&row, " %s \033[39m", console ? ">" : "❯");
         u32 mw = width(msg);
         if (mw + 20 > W) mw = 0;
         px = 5 + puttail(&row, goq.p, (u32)goq.n, W - 5 - mw);
-        if (mw) fmt(&row, "\033[%uG\033[0;38;5;245m%s", (u32)cols - mw - 1, msg);
+        if (mw) { style("39"); ink(DIM); fmt(&row, "\033[%uG%s", (u32)cols - mw - 1, msg); }
         side((u32)cols - 1, 0);
         flush_row(1);
         t.n = 0;
@@ -3238,7 +3459,7 @@ static void draw_hits(void) {
     for (u32 r = 0; r < hitrows; r++) {
         if (box) side(0, 0);
         if (hittop + r < nhits) draw_hit(&hits[hittop + r], hittop + r == pick, W);
-        else if (!r && nextsrc == nsrc) sputs(&row, "\033[0;38;5;245m    Nothing found");
+        else if (!r && nextsrc == nsrc) { ink(DIM); sputs(&row, "    Nothing found"); }
         if (box) side((u32)cols - 1, r - at < thumb);
         flush_row((int)(hitat + r));
     }
@@ -3556,13 +3777,19 @@ static void filter(void) {          // what of it fits what was typed
     }
 }
 
-static void draw_name(u32 r) {
-    const struct cand *c = &cand[pop.id[pop.top + r]];
-    u32 w = pop.w > 2 ? pop.w - 2 : 0;
-    int on = pop.top + r == pop.pick;
-    fmt(&row, "\033[%uG\033[0;48;5;%sm\033[38;5;213m%s\033[39m", pop.x + 1, on ? "241;1" : "237", on ? "▌" : " ");
+static void draw_name(u32 r) {      // or the edge above or below them
+    u32 box = (u32)pop.box, full = pop.w + 2 * box, w = pop.w > 2 ? pop.w - 2 : 0, i = pop.top + r - box, thumb = 0, at = 0;
+    if (box && (!r || r > pop.rows)) { box_edge(pop.x - 1, full, r ? 2 : 0); return; }
+    const struct cand *c = &cand[pop.id[i]];
+    if (box) box_begin(pop.x - 1, full, i == pop.pick);
+    else fmt(&row, "\033[%uG\033[0;48;5;%um ", pop.x + 1, grey(i == pop.pick ? 241 : 237));
     for (w -= putcells(&row, candt.p + c->at, c->n, w); w; w--) sputs(&row, " ");
     sputs(&row, " ");
+    if (pop.n > pop.rows) {
+        thumb = pop.rows * pop.rows / pop.n + 1;
+        at = pop.top * (pop.rows - thumb) / (pop.n - pop.rows);
+    }
+    if (box) box_end(full, r - 1 - at < thumb);
 }
 
 static int find_names(void) {       // works while no key comes, so pasted text does not open the list. 1: there is more
@@ -3625,8 +3852,8 @@ static int complete(int asked) {    // the list at the cursor. The key that ends
         else if (pop.n && (k == K_UP || k == K_DOWN)) {
             pop.pick = (pop.pick + (k == K_UP ? pop.n - 1 : 1)) % pop.n;
             pop.moved = 1;
-        } else if (pop.n && k == K_MOUSE && !mup && !(mb & 99) && (u32)my - 1 - pop.row < pop.rows && (u32)mx - 1 - pop.x < pop.w) {
-            pop.pick = pop.top + (u32)my - 1 - pop.row;
+        } else if (pop.n && k == K_MOUSE && !mup && !(mb & 99) && (u32)(my - 1 - bar) - pop.row < pop.rows && (u32)mx - 1 - pop.x < pop.w) {
+            pop.pick = pop.top + (u32)(my - 1 - bar) - pop.row;
             take = 1;
         } else if (pop.n && (k == '\t' || ((k == '\r' || k == '\n') && (asked || pop.moved || cur > pop.from)))) {
             const struct cand *c = &cand[pop.id[pop.pick]];     // Enter behind a complete name is just that
@@ -3649,9 +3876,10 @@ static void mouse(void) {
     static int clicks, down, grab;
     static u32 grabtop;
     u32 l = top, k = topk;
+    int y = my - bar;
     if (mb & 64) { move_rows(&top, &topk, mb & 1 ? 3 : -3); return; }
     long x = (long)mx - 1 - gw + (long)left;
-    u32 p = move_rows(&l, &k, my > 0 ? my - 1 : 0) ? offat(l, k, x > 0 ? (u32)x : 0) : len();
+    u32 p = move_rows(&l, &k, y > 0 ? y - 1 : 0) ? offat(l, k, x > 0 ? (u32)x : 0) : len();
     if (mup) {
         char *u = down == 2 ? link_at(p) : NULL;
         int follows = down == 2 && code();
@@ -3659,23 +3887,23 @@ static void mouse(void) {
         if (u) open_link(u); else if (follows) { follow = 1; definition(p); }
         return;
     }
-    if ((mb & 3) != 0 || (!(mb & 32) && my > rows)) return;
+    if ((mb & 3) != 0 || (!(mb & 32) && y > rows)) return;
     long n = nlines(), R = rows;
     if (mb & 32 && down == 3) {     // the marked part of the map stays under the mouse
-        long to = (long)grabtop + (my - grab) * ((n + 3) / 4 > R ? n - R : 4 * (R - R / 4)) / (R - R / 4);
+        long to = (long)grabtop + (y - grab) * ((n + 3) / 4 > R ? n - R : 4 * (R - R / 4)) / (R - R / 4);
         top = (u32)(to < 0 ? 0 : to < n ? to : n - 1);
         topk = 0;
         return;
     }
     if (!(mb & 32) && mapw && mx > cols - mapw) {
-        long to = ((long)maptop + my - 1) * 4;
+        long to = ((long)maptop + y - 1) * 4;
         if (to + 3 < (long)top || to > (long)maplast) {
             top = (u32)(to < n ? to : n - 1);
             topk = 0;
             move_rows(&top, &topk, -(R / 2));
         }
         grabtop = top;
-        grab = my;
+        grab = y;
         down = 3;
         return;
     }
@@ -3684,8 +3912,8 @@ static void mouse(void) {
         if (down != 1) return;
         follow = 1;
         if (p != cur) { if (!sel) { anchor = cur; sel = 1; } cur = p; }
-        if (my >= rows) move_rows(&top, &topk, 1);
-        else if (my <= 1) move_rows(&top, &topk, -1);
+        if (y >= rows) move_rows(&top, &topk, 1);
+        else if (y <= 1) move_rows(&top, &topk, -1);
         return;
     }
     if (mb & 16 && (code() || link_at(p))) { down = 2; return; }    // Ctrl: opens when released
@@ -3708,6 +3936,49 @@ static void mouse(void) {
     }
 }
 
+static int title_hit(void) {        // the title under the mouse, -1: none
+    for (int m = 0; m < MENUS; m++) if (offered(m, 0) && (u32)mx - 1 - title_at(m) < strlen(menus[m][0].name) + 1) return m;
+    return -1;
+}
+
+static int letter_of(const char *name) { return strchr(name, '&')[1] | 32; }
+
+static int choose(int m) {          // opens the menu m, returns the key of what was chosen or that ended it, 0: none
+    int k = 0;
+    menu = m;
+    entry = nth_entry(0);
+    while (!k) {
+        int to = -1, was = entry, i;
+        k = key();
+        if (k == K_UP || k == K_DOWN) {
+            do entry = (entry + (k == K_UP ? ENTRIES - 1 : 1)) % ENTRIES; while (!entry || !offered(menu, entry));
+            k = 0;
+        } else if (k == K_LEFT || k == K_RIGHT) {
+            for (to = menu; to = (to + (k == K_LEFT ? MENUS - 1 : 1)) % MENUS, !offered(to, 0); ) ;
+            k = 0;
+        } else if (k == '\r' || k == '\n') k = menus[menu][entry].k;
+        else if (k == K_ESC || k == K_F10) break;
+        else if (k == K_TEXT || k & ALT) {
+            int c = (k & ALT ? k & 0xff : kt[0]) | 32;
+            for (i = 0; i < MENUS; i++) if (k & ALT && offered(i, 0) && letter_of(menus[i][0].name) == c) to = i;
+            for (i = 1; i < ENTRIES && to < 0; i++) if (offered(menu, i) && letter_of(menus[menu][i].name) == c) break;
+            k = to < 0 && i < ENTRIES ? menus[menu][i].k : 0;
+        } else if (k == K_MOUSE) {
+            u32 x, w = menu_box(&x);
+            k = 0;
+            i = (u32)mx - 1 - x < w && my > 2 ? nth_entry((u32)my - 3) : 0;
+            if (mb & 64 || (mb & 3 && !mup)) continue;
+            if (i) { entry = i; if (mup) k = menus[menu][i].k; }
+            else if (my == 1 && !mup) { to = title_hit(); if (to == menu && !(mb & 32)) break; }
+            if (!i && to < 0 && !mup && !(mb & 32)) break;
+            if (to == menu) { to = -1; entry = was; }
+        }
+        if (to >= 0) { menu = to; entry = nth_entry(0); }
+    }
+    menu = -1;
+    return k == K_ESC || k == K_F10 ? 0 : k;
+}
+
 static int leave(void) {
     if (!modified()) return 1;
     int r = ask("Save changes? (y)es  (n)o  (Esc) back");
@@ -3721,7 +3992,12 @@ static int handle(int k) {          // 0: quit
     if (k == K_NONE) return 1;
     msg = "";
     follow = b != K_MOUSE;
-    if (m & ALT) return 1;
+    if (m & ALT || b == K_F10 || (b == K_MOUSE && bar && my == 1 && !mup && !(mb & 96))) {
+        int t = b == K_F10 ? 0 : b == K_MOUSE ? title_hit() : -1;
+        for (int i = 0; m & ALT && i < MENUS; i++) if (offered(i, 0) && letter_of(menus[i][0].name) == b) t = i;
+        k = bar && t >= 0 ? choose(t) : 0;
+        return k ? handle(k) : 1;
+    }
     switch (b) {
     case K_TEXT: put(kt, kn, TYPE); if (member_typed()) return complete(0); break;
     case K_PASTE: put(kt, fix_newlines(kt, kn), OTHER); break;
@@ -3766,6 +4042,7 @@ static int handle(int k) {          // 0: quit
     case C('v'): paste(); break;
     case C('a'): anchor = 0; cur = len(); sel = 1; follow = 0; break;
     case C('f'): search(); break;
+    case C('g'): ask_line(); break;
     case C('p'): go_to(0); break;
     case C('w'):
         wrap = !wrap;

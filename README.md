@@ -5,10 +5,14 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 A small, fast console editor with the keys everybody knows: ^S, ^Q, ^C, ^X, ^V, ^Z, ^F,
-Shift+arrows and the mouse. With syntax highlighting, completion, go to definition, usages and a map
-of the file. One C file, nothing but libc.
+Shift+arrows and the mouse. With a menu, syntax highlighting, completion, go to definition, usages and
+a map of the file. One C file, nothing but libc.
 
 ![cano completing a member in a C file](docs/screenshot.png)
+
+F10 or a click opens the menu, it shows the keys too:
+
+![the menu "Code" with definition, usages and complete](docs/menu.png)
 
 Shift twice goes to every file, definition and line of text in the project:
 
@@ -45,6 +49,7 @@ cano +120 file      # or file:120
 | ^C ^X ^V | clipboard of the desktop; without a selection the whole line |
 | ^Z ^Y | undo, redo |
 | ^F | search, again for the next hit, arrow up for the previous one; a capital letter makes it case-sensitive |
+| ^G | go to a line; the text follows while you type the number, Esc goes back |
 | ^A | select all |
 | Tab, Shift+Tab | indent, unindent (selected lines) |
 | Shift+arrows, mouse | select |
@@ -53,7 +58,12 @@ cano +120 file      # or file:120
 | ^U, Shift+F12 | list where the name is used |
 | ^Space | complete the name in front of the cursor; behind `.` `->` `::` the list opens by itself |
 | ^W | wrap long lines on the screen, or not |
+| F10, Alt+letter, click | the menu: arrows, Enter or the underlined letter choose, Esc closes it |
 
+- The menu offers what fits the file: "Code" is there in code only, "Follow link" in Markdown only. Windows
+  below 10 rows or 40 columns go without it.
+- The colours are those of the terminal. cano asks it for its background and takes greys that fit, so dark
+  and bright themes both work.
 - Highlights C/C++, Rust, Python, JavaScript/TypeScript, Java, Kotlin, C#, Swift, Go, shell,
   Lua, SQL, HTML/XML, CSS, JSON, YAML, TOML/INI, Markdown, Makefiles, diffs and commit messages.
 - Pressing Shift twice needs a terminal with the kitty keyboard protocol (foot, kitty, Ghostty,
@@ -93,7 +103,7 @@ cano +120 file      # or file:120
 
 ## Speed
 
-Measured on an i5-4258U, 50x160 terminal, static binary (225 KB), against nano 9.4 with syntax
+Measured on an i5-4258U, 50x160 terminal, static binary (237 KB), against nano 9.4 with syntax
 files; medians:
 
 | | cano | nano |
