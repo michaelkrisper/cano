@@ -27,7 +27,11 @@ python3 tests/e2e.py ./cano typing     # single test; SEED=N repeats a fuzz run
   in several languages.
 - Wrapping (`wrap`, ^W): a place on the screen is a line and a row of it (`top`, `topk`). `rowend()`
   decides where a row ends; `row_at()`, `move_rows()` and `offat()` build on it and also work without wrapping.
-- The map (`map`, ^N): `draw_map()` keeps the cells of 4 lines each in `cells` and sends its rows apart from
+- ^O, F12 or Ctrl+click (`definition()`): `scope_def()` goes up through the blocks around the place, `file_def()`
+  takes the best one in the file, `go_to()` with `exact` searches the other files. `defines()` judges a line,
+  `type_of()` guesses for `x.name`. `back` holds where jumps inside the file came from, Esc goes there.
+  Check changes against real code; clang's `-ast-dump=json` tells the truth for C.
+- The map: `draw_map()` keeps the cells of 4 lines each in `cells` and sends its rows apart from
   the text (`mapd`). `mapw` is 0 while it is not on the screen.
 - A colour byte of the highlighter is a colour plus `LINK`, `BOLD`, `ITALIC`. Links and
   `^P` start a second cano on top (`nested()`), so a process still holds one file.
