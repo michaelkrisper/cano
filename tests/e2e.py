@@ -360,11 +360,11 @@ static int twice(int n, struct q *r) {
     line(12); eq(at('r->'), (9, 34)); t.keys(ESC); line(12); eq(at('y +'), (3, 15)); t.keys(ESC); line(11); eq(at('n;'), (9, 21)); t.keys(ESC); line(7); eq(at('k'), (6, 15))
     line(10); eq(at('count', F12), (5, 11)); line(10); eq(at('BLUE'), (4, 12)); t.keys(O); assert 'BLUE is defined here' in t.status(), t.status()
     t.keys(ESC); eq((t.y, t.x), (9, 27)); t.keys(ESC); eq(t.y, 9); t.keys(ESC); eq(t.y, 6)            # one after the other
-    line(12); at('return'); assert 'No name here' in t.status(), t.status(); at('nowhere'); assert 'No definition of nowhere found' in t.status(), t.status()
+    line(12); at('return'); assert 'No name here' in t.status(), t.status(); at('nowhere'); t.wait(lambda: 'No def' in t.status()); assert 'No definition of nowhere found' in t.status(), t.status()
     line(12); at('there'); t.wait(lambda: 'b.c' in t.status()); assert 'Line 2/' in t.status(), t.status(); t.keys(ESC); t.wait(lambda: 'a.c' in t.status()); eq(t.y, 11)
-    line(12); at('both'); assert 'Definition: both' in t.status(), t.status(); eq([l.split('  ')[-1] for l in t.text()[:3]], ['b.c:6', 'sub/c.c:1', ''])
+    line(12); at('both'); t.wait(lambda: 'Definition: both' in t.status()); assert 'Definition: both' in t.status(), t.status(); eq([l.split('  ')[-1] for l in t.text()[:3]], ['b.c:6', 'sub/c.c:1', ''])
     t.keys(DOWN, '\r'); t.wait(lambda: 'c.c' in t.status() and 'Line' in t.status()); assert 'Line 1/' in t.status(), t.status(); t.keys(ESC); t.wait(lambda: 'a.c' in t.status())
-    t.keys(O, 'expl'); assert 'Go to: expl' in t.status(), t.status(); t.wait(lambda: 'b.c:1' in t.text()[0]); assert 'b.c:1' in t.text()[0], t.text()[0]; t.keys(ESC); eq(t.y, 11)
+    t.keys(O, 'expl'); t.wait(lambda: 'Go to: expl' in t.status()); assert 'Go to: expl' in t.status(), t.status(); t.wait(lambda: 'b.c:1' in t.text()[0]); assert 'b.c:1' in t.text()[0], t.text()[0]; t.keys(ESC); eq(t.y, 11)
     t.keys('\x1b[<16;17;10M', '\x1b[<16;17;10m'); eq((t.y, t.x), (4, 15)); t.keys(CHOME, '\r', ESC); eq((t.y, t.x), (10, 16)); t.keys(ESC, 'n'); eq(t.code(), 0)    # the place moves with the text
     put('import x\nLIMIT = 3\ndef run(self, there):\n    if there:\n        val = 1\n    else:\n        val = 2\n    return val + LIMIT + there + x.both()\ndef val(): pass\n', d + '/m.py')
     t = Term(['m.py'], cwd=d, rows=20, cols=130)
@@ -426,7 +426,7 @@ def minimap():
     t.keys(m(32, 95, 16)); eq(t.text()[0], ' 70 x'); t.keys(m(32, 95, 9)); eq(t.text()[0], '  1 ' + 'a' * 80); t.keys(m(32, 95, 15), m(0, 95, 15, 'm'), m(32, 95, 18)); eq(t.text()[0], ' 47 x')
     on = t.map()[1]; t.keys(m(0, 95, on[0] + 1), m(0, 95, on[0] + 1, 'm')); eq(t.text()[0], ' 47 x'); t.keys(CEND); eq(t.map()[1][-1], 20)
     t.keys(CHOME, DEL * 4); eq(t.map()[0][0][-1], '\u2801'); t.keys(UNDO); eq(t.map()[0], cells)
-    t.keys(ctrl('p'), 'zzzz'); eq(''.join(t.text()[:-1]), ''); eq(t.map(), (none, [])); t.keys(ESC); eq(t.map()[0], cells)
+    t.keys(ctrl('p'), 'zzzz'); t.wait(lambda: 'zzzz   0 in' in t.status()); eq(''.join(t.text()[:-1]), ''); eq(t.map(), (none, [])); t.keys(ESC); eq(t.map()[0], cells)
     t.resize(22, 29); eq(t.map()[1], []); t.resize(22, 30); eq(t.map()[0], cells); assert t.map()[1]; t.keys(QUIT); eq(t.code(), 0)
     t = Term([F], cols=100, env={'TERM': 'linux'}); eq(t.map()[1], []); t.keys(QUIT); eq(t.code(), 0)
 @test
