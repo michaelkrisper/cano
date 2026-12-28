@@ -22,7 +22,8 @@ python3 tests/e2e.py ./cano typing     # single test; SEED=N repeats a fuzz run
 - Keys arrive in two encodings: the classic one and CSI u (`kitty_key()`), where releases and Shift
   alone are reported too. `kitty_keys` in `tests/e2e.py` repeats the key tests with the second one.
 - `^P` or a double Shift (`go_to()`): `go_work()` reads and searches the files in 12 ms slices from `key()`, everything
-  is freed afterwards. `draw_preview()` borrows the highlighter (`set_lang()`) for the file of the
+  is freed afterwards. `draw_hits()` draws the view from top to bottom: the search, the hits, the place of the
+  selected one; a frame only from 30x6 on. `draw_preview()` borrows the highlighter (`set_lang()`) for the file of the
   selected hit and gives it back. `line_syms()` guesses definitions per line; check changes against real code
   in several languages.
 - Wrapping (`wrap`, ^W): a place on the screen is a line and a row of it (`top`, `topk`). `rowend()`
@@ -30,12 +31,15 @@ python3 tests/e2e.py ./cano typing     # single test; SEED=N repeats a fuzz run
 - ^O, F12 or Ctrl+click (`definition()`): `scope_def()` goes up through the blocks around the place, `file_def()`
   takes the best one in the file, `go_to()` with `exact` searches the other files. `defines()` judges a line,
   `type_of()` guesses for `x.name`. `back` holds where jumps inside the file came from, Esc goes there.
+  ^U, or ^O on the definition (`usages()`): `go_to(USES)`, this file is `srcs[0]` then. There `same_name()` resolves
+  every place, in the other files `use_hits()` goes by the look.
   Completion (`complete()`, ^Space or a `.`) builds on that: `gather()` collects the names when no key is waiting,
   `members()` lists a type, `find_names()` goes on with the other files, `filter()` runs per key. `draw()` puts `pop` over the text.
   Check changes against real code; clang's `-ast-dump=json` tells the truth for C.
 - The map: `draw_map()` keeps the cells of 4 lines each in `cells` and sends its rows apart from
   the text (`mapd`). `mapw` is 0 while it is not on the screen.
-- A colour byte of the highlighter is a colour plus `LINK`, `BOLD`, `ITALIC`. Links and
+- A colour byte of the highlighter is a colour plus `LINK`, `BOLD`, `ITALIC`; `draw()` adds `PAIR` for the
+  brackets that `find_pair()` found. Links and
   `^P` start a second cano on top (`nested()`), so a process still holds one file.
 - `tests/e2e.py` runs the binary in a pty behind a minimal terminal. It rejects escape sequences
   that terminal does not know, so new ones have to be added there.
