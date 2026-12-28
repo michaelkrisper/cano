@@ -582,7 +582,9 @@ def close_linked_issues(number: int) -> None:
     )
     pr = data["data"]["repository"]["pullRequest"]
     for issue in pr["closingIssuesReferences"]["nodes"]:
-        if issue["state"] == "OPEN":
+        if issue["state"] != "OPEN":
+            continue
+        try:
             run(
                 "gh",
                 "issue",
@@ -596,6 +598,9 @@ def close_linked_issues(number: int) -> None:
                 f"Fixed by #{number}.",
             )
             print(f"Closed #{issue['number']}.")
+        except RuntimeError as error:
+            # GitHub may have closed it meanwhile; the merge still has to be released.
+            print(f"Issue #{issue['number']} not closed: {error}")
 
 
 def cmd_automerge() -> int:
