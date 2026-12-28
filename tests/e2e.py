@@ -20,7 +20,7 @@ def kitty(b):                   # the same keys as CSI u, each with its release
         k = m[0].decode()
         if k == '\x1b[Z': return '\x1b[9;2u\x1b[9;2:3u'
         if len(k) > 1: return k if '<' in k or '99;' in k or k[1] == 'O' else k + re.sub(r'\[(\d*)(;\d+)?([A-D~HF])$', lambda n: f'[{n[1] or 1}{n[2] or ";1"}:3{n[3]}', k)
-        c, u = {'\r': '13', '\t': '9', '\x7f': '127', '\x1b': '27', '\x08': '127;5'}.get(k), ord(k)
+        c, u = {'\r': '13', '\t': '9', '\x7f': '127', '\x1b': '27', '\x08': '127;5', '\0': '32;5'}.get(k), ord(k)
         if not c: c = f'{u + 96};5' if u < 32 else f'{ord(k.lower())}:{u};2;{u}' if k.isupper() else f'{u};;{u}' if u < 128 else f'0;;{u}'
         s = ('\x1b[57441;2u', '\x1b[57441;1:3u') if k.isupper() else ('', '')
         return s[0] + f'\x1b[{c}u' + '\x1b[' + c.split(';')[0] + (';5' if ';5' in c else ';1') + ':3u' + s[1]
@@ -372,6 +372,30 @@ static int twice(int n, struct q *r) {
     line(8); at('both'); t.wait(lambda: 'x.py' in t.status()); assert 'Line 2/' in t.status(), t.status(); t.keys(ESC); t.wait(lambda: 'm.py' in t.status()); t.keys(ESC); eq(t.code(), 0)
     t = Term(['t.txt'], cwd=d, cols=130); assert '^O' not in t.status(), t.status(); t.keys(O); assert 'No link here' in t.status(), t.status(); t.keys(QUIT); eq(t.code(), 0)
 @test
+def completion():
+    d = os.path.join(D, 'comp'); os.makedirs(d); S = '\0'
+    put('#include "b.h"\nstruct p { int xpos, ypos; struct q *next; };\n\nint main(void) {\n    struct p one, *two;\n    \n}\n', d + '/a.c')
+    put('struct q {\n    int width;     // of it\n    char *name;\n};\ntypedef struct {\n    int deep;\n} pit;\nint how_wide(struct q *x) {\n    return x->width;\n}\n', d + '/b.c')
+    put('import mod\nclass Pen:\n    ink = 3\n    def __init__(self):\n        self.color = 1\n    def draw(self, x):\n        pass\npen = Pen()\n', d + '/a.py'); put('def helper(): pass\nLIMIT = 3\n', d + '/mod.py')
+    def shown():               # what the list has, the selected one is marked
+        t.pump(.02); return [('>' if any(i[:-11]) else '') + ''.join(c or '' for c, a, i in zip(r[:-11], a[:-11], i[:-11]) if 'b' in a or i).strip() for r, a, i in zip(t.scr[:-1], t.att, t.inv) if any(i[:-11]) or any('b' in x for x in a[:-11])]
+    def lists(*want): t.wait(lambda: shown() == list(want)); eq(shown(), list(want))
+    row = lambda: t.text()[t.y][4:].strip()
+    t = Term(['+6', 'a.c'], cwd=d, rows=20, cols=130); assert '^␣' in t.status(), t.status()
+    t.keys(END, 'one.'); lists('>xpos', 'ypos', 'next'); t.keys(DOWN); lists('xpos', '>ypos', 'next'); t.keys(UP, UP); lists('xpos', 'ypos', '>next'); t.keys('\t'); lists(); eq(row(), 'one.next')
+    t.keys('->'); lists('>width', 'name'); t.keys('n'); lists('>name'); t.keys(BS); lists('>width', 'name'); t.keys(ESC); lists(); eq(row(), 'one.next->')        # from another file
+    t.keys('wid', '\r'); eq(row(), ''); t.keys('two->', 'y'); lists('>ypos'); t.keys('\r', ' = 1;'); eq(row(), 'two->ypos = 1;')      # a name that was typed without the list
+    t.keys('\r', 'one.', '\r'); eq(row(), ''); t.keys('one.xpos = 2;'); eq(row(), 'one.xpos = 2;'); lists()
+    t.keys('\r', 'one.', 'xpos', '\r'); eq(row(), ''); t.keys('how', S); lists('>how_wide', 'throw'); t.keys(f'\x1b[<0;10;{t.y + 2}M', f'\x1b[<0;10;{t.y + 2}m'); eq(row(), 'how_wide')
+    t.keys(BS * 8, 'hwd', S); lists('>how_wide'); t.keys('\r', '(one.', 'yp', '\t', ');'); eq(row(), 'how_wide(one.ypos);'); t.keys(UNDO, UNDO); eq(row(), 'how_wide(one.yp')
+    t.keys('\r', '// one.'); lists(); t.keys('\r', 'puts("one.'); lists(); t.keys('");', '\r', 'zzz', S); t.wait(lambda: 'Nothing to complete' in t.status()); assert 'Nothing to complete' in t.status(), t.status()
+    t.keys(CEND, 'pit p;', '\r', 'p.'); lists('>deep'); t.keys(SAVE); lists(); t.resize(10, 130); t.keys(*'\r' * 7, 'p.'); lists('>deep'); eq((t.y, t.text()[7][4:].strip()), (8, 'deep'))      # above the cursor
+    t.keys(ESC, SAVE, ESC); eq(t.code(), 0)
+    t = Term(['a.py'], cwd=d, rows=20, cols=130); t.keys(CEND, 'pen.'); lists('>ink', 'color', 'draw'); t.keys('dr\t', '\r', 'Pen.', 'i', '\t'); eq(row(), 'Pen.ink'); t.keys('\r', 'mod.'); lists('>helper', 'LIMIT')
+    t.keys(ESC, CHOME, DOWN * 6, END, '\r', 'self.', 'c'); lists('>color'); t.keys(ESC, QUIT, 'n'); eq(t.code(), 0)
+    for f in 'a.md', 'a.txt', 'a.json':
+        put('word wording\n', d + '/' + f); t = Term([f], cwd=d, cols=130); assert '^␣' not in t.status(), t.status(); t.keys('wo', S); lists(); t.keys(BS, 'x.'); lists(); t.keys(QUIT, 'n'); eq(t.code(), 0)
+@test
 def kitty_keys(f=None):         # the tests of the keys once more, then what is new
     global KITTY
     KITTY = True
@@ -387,7 +411,7 @@ def kitty_keys(f=None):         # the tests of the keys once more, then what is 
         t.keys(UNDO); eq(t.text()[0], '  1 x'); n = t.bytes; t.send('\x1b[97;1:3u' * 5); t.pump(.1); eq(t.bytes, n)       # releases draw nothing
         t.send('\x1b[1079::122;5u\x1b[57420u'); t.pump(.1); assert 'Line 2/' in t.status(), t.status(); t.keys(QUIT); eq(t.code(), 0)
     finally: KITTY = False
-kitty_keys.args = [None, typing, deleting, undo_redo, clipboard, indenting, searching, quitting, mouse, links, definition]
+kitty_keys.args = [None, typing, deleting, undo_redo, clipboard, indenting, searching, quitting, mouse, links, definition, completion]
 @test
 def display():
     put('\ta\x01\xe4b\n'.encode('latin1') + 'wide 漢字 x\n'.encode() + b'0123456789' * 20 + b'\n'); t = Term([F], cols=51); t.keys(ctrl('w'))
@@ -449,7 +473,7 @@ def fuzz(seed):
     global KITTY
     ks = [UP, DOWN, RIGHT, LEFT, HOME, END, SR, SL, SD, SEND, CR, CL, CHOME, CEND, DEL, BTAB, UNDO, REDO, COPY, CUT, PASTE, ALL, BS,
           '\r', '\r', '\t', '\x08', '\x1b[5~', '\x1b[6~', '\x1b[5;2~', '\x1b[1;2A', 'a', 'b ', '"', "'", '/*', '*/', 'ä', '漢', '👍🏽', '👨‍👩‍👧', '#', '(', 'int x = 1;',
-          FIND + 'a\r', FIND + FIND + '\r', FIND + 'zz' + ESC, ctrl('w'), ctrl('o'), ctrl('o'), '\x1b[24~', '\x1b[<16;8;3M\x1b[<16;8;3m', 'long words and more ' * 5, ctrl('p') + 'a' + DOWN + ESC, '*', '**', '_', '[t](u)', 'http://a.b/c ', '\x1b[<65;5;5M', '\x1b[<64;5;5M', '\x1b[200~x\r\n  y\x1b[201~', SAVE, '\x1b[1;3A', '\x1b[99;99;99z', '\x1bOq']
+          FIND + 'a\r', FIND + FIND + '\r', FIND + 'zz' + ESC, ctrl('w'), ctrl('o'), ctrl('o'), '\x1b[24~', '\x1b[<16;8;3M\x1b[<16;8;3m', '\0', 'a\0', 'self.', 'x.', 'long words and more ' * 5, ctrl('p') + 'a' + DOWN + ESC, '*', '**', '_', '[t](u)', 'http://a.b/c ', '\x1b[<65;5;5M', '\x1b[<64;5;5M', '\x1b[200~x\r\n  y\x1b[201~', SAVE, '\x1b[1;3A', '\x1b[99;99;99z', '\x1bOq']
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     r = random.Random(seed); p = F + EXTS[seed]; KITTY = seed % 2 == 1
     put(open(__file__, 'rb').read()[:3000] if seed % 3 else 'a\n\tb "c\n/* d\n', p)
