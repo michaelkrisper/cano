@@ -5,8 +5,8 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 A small, fast console editor with the keys everybody knows: ^S, ^Q, ^C, ^X, ^V, ^Z, ^F,
-Shift+arrows and the mouse. With syntax highlighting and a map of the file. One C file, nothing
-but libc.
+Shift+arrows and the mouse. With syntax highlighting, go to definition and a map of the file.
+One C file, nothing but libc.
 
 ![cano editing a C file](docs/screenshot.png)
 
@@ -45,9 +45,8 @@ cano +120 file      # or file:120
 | Tab, Shift+Tab | indent, unindent (selected lines) |
 | Shift+arrows, mouse | select |
 | Shift Shift, ^P | go to everything: files, definitions and text below the folder cano was started in |
-| Ctrl+click, ^O | follow the link (Markdown) |
+| ^O, F12, Ctrl+click | go to the definition of the name, in Markdown follow the link |
 | ^W | wrap long lines on the screen, or not |
-| ^N | show or hide the map |
 
 - Highlights C/C++, Rust, Python, JavaScript/TypeScript, Java, Kotlin, C#, Swift, Go, shell,
   Lua, SQL, HTML/XML, CSS, JSON, YAML, TOML/INI, Markdown, Makefiles, diffs and commit messages.
@@ -58,14 +57,18 @@ cano +120 file      # or file:120
   `screen.c`. The lower half shows the place of the selected hit. Enter or a second click opens it
   on top, Esc there leads back. Files that `.gitignore` excludes
   are left out (needs git). Definitions are recognized by the look of the line, not by a parser.
+- Go to definition looks around the place first (variables, parameters), then in the file, then in the
+  other files of the same language below the folder cano was started in. Of `x.name` it takes the one that
+  belongs to the type of `x`, if that is easy to see. If several are equally good there is a list. Esc leads
+  back. It goes by the look of the lines and the indentation, not by a parser, so it can be wrong.
 - Markdown shows bold, italic and underlined links. A link to a heading jumps there, one to
   another text file opens it on top (^Q leads back), everything else goes to `xdg-open`.
 - Lines that are too long are wrapped between words and go on with the same indentation. That is only
   on the screen, the file stays as it is. Arrow up and down move by one row, Home and End go to the ends of the whole line.
 - The map at the right edge shows the shape of the file in its colours, four lines per row. The marked
-  part is what the screen shows; click or drag to go somewhere else, the cursor stays where it is. The map
-  needs a window that leaves 80 columns for the text, and a font with Braille.
-- Wrapping and the map are on whenever cano starts.
+  part is what the screen shows; click or drag to go somewhere else, the cursor stays where it is. It
+  needs a font with Braille. Only windows narrower than 30 columns and the Linux console go without it.
+- Wrapping is on whenever cano starts.
 - Clipboard: OSC 52 in both directions, so the terminal must support it (tested with foot).
   It should also work under sudo and over ssh, which is not tested yet. If the terminal does
   not answer, ^V pastes what was copied in cano.

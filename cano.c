@@ -9,7 +9,7 @@
 // Screen: each row is built in memory and sent only if its hash changed. A line that is
 // too long takes several rows (^W). Where they break is worked out when needed, not stored.
 //
-// Map (^N): the file in Braille at the right edge, a dot is a line and 4 columns. The cells
+// Map: the file in Braille at the right edge, a dot is a line and 4 columns. The cells
 // are kept until one of their lines changes, scrolling only moves them.
 //
 // Clipboard: OSC 52 in both directions, so the terminal does the work. No helper
@@ -20,7 +20,8 @@
 // is known, an edit just lowers it.
 //
 // Go to (^P, Shift twice): no index is kept. The files are read and searched in slices of a few
-// ms while no key comes, so typing never waits for them.
+// ms while no key comes, so typing never waits for them. Go to definition (^O) searches the same
+// way if the file itself does not have it. There is no parser, the look of a line has to do.
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -123,6 +124,7 @@ static u32 *lo;                     // line starts, see top
 static u8 *ls;                      // highlighter state at each line start
 static u32 lcap, lgs, lge, hv, hold;     // hold: the states behind hv up to here follow from one another
 static u32 d0, d1 = UINT32_MAX;     // lines changed since the last draw
+static u32 back[32], nback;         // where the jumps to a definition in this file came from
 
 static u32 len(void) { return bcap - (ge - gs); }
 static u32 nlines(void) { return lcap - (lge - lgs); }
@@ -185,6 +187,7 @@ static void touch(int count) {      // line at the gap; count: number of lines c
 }
 
 static void ins(u32 p, const char *s, u32 n) {
+    for (u32 i = 0; i < nback; i++) if (back[i] >= p) back[i] += n;
     gap_to(p);
     room(n);
     touch(memchr(s, '\n', n) != NULL);
@@ -198,6 +201,7 @@ static void ins(u32 p, const char *s, u32 n) {
 }
 
 static void del(u32 p, u32 n) {
+    for (u32 i = 0; i < nback; i++) if (back[i] > p) back[i] = back[i] > p + n ? back[i] - n : p;
     gap_to(p);
     u32 tot = len(), e = lge;
     while (e < lcap && tot - lo[e] <= p + n) e++;
@@ -973,6 +977,8 @@ static char *cur_link(void) {       // also right behind it
     return u || !cur || at(cur - 1) == '\n' ? u : link_at(cur - 1);
 }
 
+static int code(void) { return lang && !(lang->fl & LAX) && lang->fl & (CALLS | VAR); }      // names have definitions
+
 // ---- file ------------------------------------------------------------------
 
 static char *name;                  // as given, NULL: none yet
@@ -1252,7 +1258,7 @@ static u32 top, topk, left;         // topk: row of the line top that comes firs
 static int follow = 1;              // bring the cursor into view on the next draw
 static uint64_t *rowh;
 static struct { u32 l, k; u8 st; } *shown;  // what each row was drawn with: line, row of it, highlighter state
-static int map = 1, mapw;           // the map is wanted; its width with the space in front of it, 0: not on the screen
+static int mapw;                    // width of the map with the space in front of it, 0: not on the screen
 static u32 maptop, maplast;         // first row of it that is shown, last line of the text on the screen
 static uint64_t *mapd;              // what each row of it was drawn with: line and mark, 0: nothing
 #define MAPW 10
@@ -1419,10 +1425,10 @@ static void draw_map(u32 n) {
 }
 
 static u32 draw_status(u32 cl) {
-    // All keys are always shown, ^O only on a link. If the line is short, the last labels go first.
+    // All keys are always shown, ^O only in code and on a link. If the line is short, the last labels go first.
     static const char *const keys[][2] = {
         { " ^S", " Save" }, { " ^Q", " Quit" }, { " ^F", " Find" }, { " ^P", " Go to" }, { " ^Z", " Undo" }, { " ^Y", " Redo" },
-        { " ^X", " Cut" }, { " ^C", " Copy" }, { " ^V", " Paste" }, { " ^W", " Wrap" }, { " ^N", " Map" }, { " ^O", " Open" },
+        { " ^X", " Cut" }, { " ^C", " Copy" }, { " ^V", " Paste" }, { " ^W", " Wrap" }, { " ^O", " Open" }, { " ^O", " Definition" },
     };
     enum { KEYS = sizeof keys / sizeof *keys };
     u32 w = 0, W = (u32)cols, curx = 0;
@@ -1441,7 +1447,7 @@ static u32 draw_status(u32 cl) {
     } else {
         static str right;
         const char *nm = name ? name : "[New]";
-        u32 n = nlines(), nk = KEYS - 1, need = 2 + 3 * nk, k = 0;
+        u32 n = nlines(), nk = KEYS - 2, need = 2 + 3 * nk, k = 0;
         if (width(nm) > W / 3 && strrchr(nm, '/')) nm = strrchr(nm, '/') + 1;
         right.n = 0;
         fmt(&right, "Line %u/%u ", n, n);       // widest, so that the labels stay put
@@ -1450,14 +1456,19 @@ static u32 draw_status(u32 cl) {
         w = 1 + putcells(&row, nm, (u32)strlen(nm), W > 4 ? W - 4 : 0);
         u32 room = W > w + rw + 3 ? W - w - rw - 3 : 0;
         if (modified()) { sputs(&row, " *"); w += 2; }
-        if (need + 3 <= room && cur_link()) { nk++; need += 3; }
+        const char *const *last = keys[KEYS - 1 - !code()];
+        if (need + 3 <= room && (code() || cur_link())) { nk++; need += 3; }
         if (msg[0]) {
             sputs(&row, "   ");
             w += 3 + putcells(&row, msg, (u32)strlen(msg), W > w + 3 ? W - w - 3 : 0);
         } else if (need <= room) {
-            for (u32 l; k < nk && need + (l = (u32)strlen(keys[k][1])) <= room; k++) need += l;
+            for (u32 l; k < nk && need + (l = (u32)strlen(k < KEYS - 2 ? keys[k][1] : last[1])) <= room; k++) need += l;
             sputs(&row, "  ");
-            for (u32 i = 0; i < nk; i++) { sputs(&row, kitty && keys[i][0][2] == 'P' ? " ⇧⇧" : keys[i][0]); if (i < k) sputs(&row, keys[i][1]); }
+            for (u32 i = 0; i < nk; i++) {
+                const char *const *key = i < KEYS - 2 ? keys[i] : last;
+                sputs(&row, kitty && key[0][2] == 'P' ? " ⇧⇧" : key[0]);
+                if (i < k) sputs(&row, key[1]);
+            }
             w += need;
         }
         right.n = 0;
@@ -1501,7 +1512,7 @@ static void draw(void) {
     gw = 4;
     for (u32 v = n; v >= 1000; v /= 10) gw++;
     if (cols < 30) gw = 0;
-    set_map(map && !console && cols >= gw + MAPW + 1 + 80 ? MAPW + 1 : 0);      // 80 columns stay for the text
+    set_map(!console && cols >= 30 ? MAPW + 1 : 0);
     u32 W = tw = (u32)(cols - gw - mapw), R = (u32)rows;
     struct vrow cv = row_at(cl, UINT32_MAX, cur);
     topk = top < n ? row_at(top, topk, UINT32_MAX).k : 0;      // the line may have become shorter
@@ -1760,6 +1771,7 @@ static int parse(void) {
         case 3: r = K_DEL; break;
         case 5: r = K_PGUP; break;
         case 6: r = K_PGDN; break;
+        case 24: return C('o');     // F12
         }
     }
     return r == K_NONE ? r : r | (m & 1 ? SHIFT : 0) | (m & 2 ? ALT : 0) | (m & 4 ? CTRL : 0);
@@ -2256,7 +2268,7 @@ static void open_link(char *u) {
 #define MAXSRCS ((size_t)256 << 20) // all texts together
 #define HITS 500
 
-struct src { u32 path, n, s0, s1; size_t at; u8 got; };     // text at..at+n, definitions s0..s1
+struct src { u32 path, n, s0, s1; size_t at; u8 got; };     // text at..at+n, definitions s0..s1, got: 2 for this file
 struct sym { u32 at, n, mask; };    // in the text of its file; mask: letters in it
 struct hit { u32 score, src, at, n; u8 kind; };             // the name, or the line for INTEXT
 enum { INNAME, INSYM, INTEXT };
@@ -2270,6 +2282,7 @@ static u32 nhits, pick, hittop, hitrows;
 static struct { const char *q; u32 n, mask; } term[8];      // all of them must be found
 static u32 nterm;
 static int gofold, stale;           // stale: goq has changed
+static int exact;                   // only definitions of def, at least this good, see defines()
 
 static void add_src(size_t path) {
     if (nsrc == csrc) srcs = grow(srcs, (csrc = csrc * 2 + 256) * sizeof *srcs);
@@ -2434,6 +2447,248 @@ static void add_syms(const char *text, u32 n, const struct lang *g) {
     }
 }
 
+static const char *bol(const char *t, const char *p) { const char *q = memrchr(t, '\n', (size_t)(p - t)); return q ? q + 1 : t; }
+
+// ---- go to definition ------------------------------------------------------
+//
+// Only lines with the name in them are looked at, mostly by line_syms(). The indentation tells what
+// the blocks are: the name is looked for in those around the place, then in the file, then in the project.
+
+#define NONE UINT32_MAX
+#define DEFLINE 4000                // so much of a line is looked at
+
+static struct { const char *q, *type, *decl; u32 n, tn; int member; } def;   // the name; of x.name also the type of x, decl: or the line that has it
+
+static u32 next_name(const char *t, u32 i, u32 e, const char *q, u32 m) {    // the next q in i..e that is a whole word
+    for (const char *p = t + i; (p = seek(p, (size_t)(t + e - p), q, m, 0)); p++)
+        if ((p == t || !isw(p[-1])) && (p + m == t + e || !isw(p[m]))) return (u32)(p - t);
+    return NONE;
+}
+
+static const char *skip(const char *p, const char *e, const char *set) { while (p < e && *p && strchr(set, *p)) p++; return p; }
+
+static const char *eol(const char *p, const char *e) { const char *q = memchr(p, '\n', (size_t)(e - p)); return q ? q : e; }
+
+enum { PLAIN, FIELDS, VALUES };
+
+// What the block is that p is in: of a struct or class, of an enum or code. open: its { if that is
+// in the same line, else the line above that is not as far in opens it. h: gets that line.
+static int owner(const char *t, const char *p, const char *open, const struct lang *g, const char **h) {
+    static const char *const kinds[] = { "enum", "struct", "union", "class", "interface", "impl", "trait", "object", "record", "protocol", "extension" };
+    const char *a = *h = bol(t, p), *e = open, *b;
+    size_t in = (size_t)(skip(a, p, " \t") - a);
+    int far = 1000;
+    if (!open) do {
+        if (!in || *h == t || !far--) return PLAIN;
+        e = *h - 1;
+        *h = bol(t, e);
+        b = skip(*h, e, " \t");
+    } while (b == e || (size_t)(b - *h) >= in || strchr("#{", *b) || (g->bo && e[-1] == ':'));
+    for (size_t i = 0; i < sizeof kinds / sizeof *kinds; i++) {
+        u32 o = next_name(t, (u32)(*h - t), (u32)(e - t), kinds[i], (u32)strlen(kinds[i]));
+        if (o == NONE || memchr(*h, '(', (size_t)(t + o - *h))) continue;
+        for (b = skip(t + o + strlen(kinds[i]), e, " "); b < e && isw(*b); ) b++;
+        b = skip(b, e, " \r");
+        if (g->fl & PRE && b < e && *b != '{' && *b != ':') continue;      // struct x *f() {
+        return i ? FIELDS : VALUES;
+    }
+    return PLAIN;
+}
+
+// Does its line define the name at p? 1: it only gives it a value, 2: yes, 3: for the whole file or
+// as a member, 4: of the right type. inner: in a block that begins and ends in this line.
+static int defines(const char *t, u32 n, u32 p, const struct lang *g, int *inner) {
+    const char *s = t + p, *z = s + def.n, *a0 = bol(p > DEFLINE ? s - DEFLINE : t, s);
+    if (s - a0 == DEFLINE) return 0;
+    const char *a = skip(a0, s, " \t"), *e = eol(s, z - t + DEFLINE < n ? z + DEFLINE : t + n), *open[8] = { 0 }, *shut = NULL, *x, *h;
+    char prev = 0;                      // in front of the name
+    int d = 0, eq = 0, col = a > a0, loop = 0, k = 0, in = 0, own;
+    while (e > z && (e[-1] == ' ' || e[-1] == '\r')) e--;
+    if (*a == '#' && g->fl & PRE) { a++; col = 0; }
+    else if (!isw(*a) && *a != '}') return 0;
+    for (x = a; x < s; x++) {           // to the statement with the name
+        int w = d || (x > a0 && isw(x[-1])) ? 0 : s - x > 3 && !memcmp(x, "for", 3) ? 3 : g->fl & USETAB && s - x > 2 && !memcmp(x, "if", 2) ? 2 : 0;
+        if (w && !isw(x[w])) { a = skip(x + w, s, " ("); x = a - 1; loop = 1; prev = 0; continue; }     // Go: if x := f(); x {
+        if (*x == '(' || *x == '[' || (*x == '{' && (d || eq))) d++;
+        else if (d && strchr(")]}", *x)) d--;
+        else if (!d && strchr(";{}", *x)) {
+            if (*x == '{' && in < 7) open[++in] = x; else if (*x == '}') shut = in ? open[in--] : NULL;
+            a = x + 1;
+            eq = 0;
+        } else if (!d && *x == '=') eq = 1;
+        if (!strchr(" \t*&", *x)) prev = *x;
+    }
+    *inner = in ? 1 : loop ? 2 : 0;
+    const char *next = skip(z, e, " ");
+    u32 rest = (u32)(e - next);
+    char c = rest ? *next : 0, c1 = rest > 1 ? next[1] : 0;
+    int sets = c == '=' && c1 != '=' && c1 != '>', expr = !eq && memmem(a, (size_t)(s - a), "&& ", 3);
+    if (sets && s - a0 >= 5 && (!memcmp(s - 5, "self.", 5) || !memcmp(s - 5, "this.", 5))) return 1;
+    if (d) return 0;
+    a = skip(a, s, " \t");
+    for (x = z; x < e; x++) {           // and its end
+        if (*x == '(' || *x == '[' || (*x == '{' && (d || eq))) d++;
+        else if (d && strchr(")]}", *x)) d--;
+        else if (!d && *x == '}') { e = x; break; }
+        else if (!d && strchr(";{", *x)) { e = x + 1; break; }
+        else if (!d && *x == '=') eq = 1;
+    }
+    own = owner(t, s, open[in], g, &h);
+    if (own == VALUES && (!prev || strchr("{,", prev)) && (!c || strchr(",=}({", c))) k = 2;
+    else if (own == FIELDS && g->bo && ((c == ':' && c1 != ':') || (g->fl & USETAB && s == a))) k = 2;
+    else if (g->bo && prev == '}' && c && strchr(";,=[", c)) k = !shut || owner(t, s, shut, g, &h) ? 2 : 0;       // struct { ... } name;
+    else if (loop && (!isw(c) || has(next, rest, 0, "in ") || has(next, rest, 0, "of ")) && (memmem(z, (size_t)(e - z), " in ", 4) || memmem(z, (size_t)(e - z), " of ", 4) || (!eq && memmem(z, (size_t)(e - z), " : ", 3)))) k = 2;
+    else if (g->fl & USETAB && (!prev || prev == ',') && (c == ',' || c == ':') && memmem(z, (size_t)(e - z), ":=", 2)) k = 2;
+    else if (!g->bo && ((s - a > 3 && !memcmp(s - 4, " as ", 4)) || (eq && (!prev || prev == ',') && (sets || c == ',')))) k = 1;     // a, b = ...
+    else if (isw(*a) && !expr && (s > a || (c && strchr("=(:;,[{", c)))) {
+        u32 was = nsym;
+        symrun++;
+        line_syms(t, a, e, g->fl);
+        for (u32 i = was; i < nsym; i++) if (syms[i].at == p) k = 2;
+        if (k && s == a && sets && e[-1] != ',') k = 1;
+        // int a = 1, b;
+        if (!k && nsym > was && g->bo && prev == ',' && t + syms[was].at > a && t + syms[was].at < s && (!c || strchr(",;=[", c))) k = 2;
+        nsym = was;
+    }
+    if (k < 2) return k && !g->bo && s == a0 ? 3 : k;
+    if (def.member) {
+        if (own != FIELDS || h == def.decl || !def.tn) return own != FIELDS ? 2 : h == def.decl ? 4 : 3;
+        e = eol(h, t + n);
+        x = open[in] ? memrchr(h, '}', (size_t)(e - h)) : NULL;             // typedef struct { ... } name;
+        return next_name(t, (u32)(h - t), (u32)((open[in] ? open[in] : e) - t), def.type, def.tn) != NONE || (x && next_name(t, (u32)(x - t), (u32)(e - t), def.type, def.tn) != NONE) ? 4 : 3;
+    }
+    if (own == VALUES) { *inner = 0; return *h == ' ' || *h == '\t' ? 2 : 3; }
+    return *inner || col ? 2 : 3;
+}
+
+static u32 param(const char *t, u32 n, u32 i, const struct lang *g) {   // the name in the ( ) that open at i
+    for (u32 d = 0, end = n - i > 4000 ? i + 4000 : n; i < end; i++) {
+        char c = t[i];
+        if (c == '(') d++;
+        else if (c == ')') d--;
+        else if (!d && !isw(c) && c != ' ') break;      // Go has several
+        if (!d || !isw(c)) continue;
+        u32 w = i, b = i - 1;
+        while (i < end && isw(t[i])) i++;
+        u32 z = i--;
+        if (z - w != def.n || memcmp(t + w, def.q, def.n)) continue;
+        while (issp(t[b])) b--;
+        while (z < n && issp(t[z])) z++;
+        if (g->fl & USETAB ? t[b] == '(' || t[b] == ',' : z < n && strchr(",):=[?", t[z]) && !strchr(":=.", t[b])) return w;
+    }
+    return NONE;
+}
+
+static u32 arrow_param(const char *t, u32 n, u32 i, u32 e, const struct lang *g) {     // (name) => or name => in i..e
+    for (const char *x = t + i, *y; (x = memmem(x, (size_t)(t + e - x), "=>", 2)); x += 2) {
+        for (y = x; y > t + i && y[-1] == ' '; ) y--;
+        if (y - (t + i) >= def.n && next_name(t, (u32)(y - t) - def.n, (u32)(y - t), def.q, def.n) != NONE) return (u32)(y - t) - def.n;
+        if (y == t + i || y[-1] != ')') continue;
+        int d = 0;
+        do if (*--y == ')') d++; else if (*y == '(') d--; while (d && y > t + i);
+        u32 o = param(t, n, (u32)(y - t), g);
+        if (!d && o != NONE) return o;
+    }
+    return NONE;
+}
+
+// The definition that can be seen from p in this file, which must be in one piece.
+static u32 scope_def(u32 p) {
+    u32 in = NONE, weak = NONE, maybe = NONE, n = len(), first = lineof(p);
+    int block = lang->bo != NULL, inner;    // else giving it a value makes a variable, and it is seen in the whole function
+    for (u32 l = first + 1; l--; ) {
+        u32 a = lstart(l), e = lend(l), i = a, col = 0, o, was = nsym;
+        if (e - a > DEFLINE) e = a + DEFLINE;
+        while (i < e && (buf[i] == ' ' || buf[i] == '\t')) i = a + adv(buf + a, e - a, i - a, &col);
+        if (i == e || (block && col > in)) continue;
+        states(l);
+        if (*lst(l)) continue;              // in a comment or a string
+        int pre = buf[i] == '#' && lang->fl & PRE;
+        if (block && !(lang->fl & PRE) && col < in && (o = arrow_param(buf, n, i, e, lang)) != NONE) return o;
+        if (!pre && !isw(buf[i]) && buf[i] != '}') continue;
+        if (block && (buf[e - 1] == ':' || (e - i > 2 && !memcmp(buf + e - 2, ":;", 2)))) continue;       // labels
+        for (o = i; (o = next_name(buf, o, e, def.q, def.n)) != NONE; o += def.n) {
+            int k = defines(buf, n, o, lang, &inner);
+            if (!k || (l == first ? o > p && inner : inner == 1 || (inner == 2 && block && col >= in))) continue;
+            if (block ? k > 1 : k > 1 && o > i && col <= in && memcmp(buf + i, "for", 3)) return o;
+            if (!block) { if (col > in) maybe = o; else weak = o; break; }
+        }
+        if (pre) continue;
+        symrun++;
+        if (isw(buf[i])) line_syms(buf, buf + i, buf + e, lang->fl);
+        u32 fn = 0, s = nsym > was ? syms[was].at : 0, z = nsym > was ? s + syms[was].n : 0;
+        nsym = was;
+        if (z) {
+            const char *x = memchr(buf + i, '(', e - i);
+            while (z < e && buf[z] == ' ') z++;
+            if (z < e && buf[z] == '<') z = x ? (u32)(x - buf) : e;
+            fn = x && (buf + z == x || has(buf, e, i, "func ") || (!(lang->fl & PRE) && memmem(x, (size_t)(buf + e - x), "=>", 2))) ? (u32)(x - buf) : 0;
+            if (fn && s == i && lang->fl & PRE) fn = 0;             // a macro: for_each(x) {
+            if (!fn && s > i && !block) fn = z;         // class x:
+        }
+        if (col < in) {
+            if (fn && !has(buf, e, i, "class ") && (o = param(buf, n, fn, lang)) != NONE) return o;
+            if (fn && maybe != NONE) weak = maybe;
+            if (fn && weak != NONE && in != NONE) return weak;
+            in = col;
+        }
+        if (fn) maybe = NONE;
+        else if (col <= in && maybe != NONE) { weak = maybe; maybe = NONE; }
+    }
+    return weak;
+}
+
+// The best one in the file wherever it is, how: see defines(). Of equal ones the closest.
+static u32 file_def(u32 p, int *how) {
+    u32 best = NONE;
+    int inner;
+    *how = 0;
+    for (u32 o = 0, n = len(); (o = next_name(buf, o, n, def.q, def.n)) != NONE; o += def.n) {
+        int k = defines(buf, n, o, lang, &inner);
+        if (k < *how || !k || (k == *how && (k == 1 || (o > p ? o - p : p - o) > (best > p ? best - p : p - best)))) continue;
+        *how = k;
+        best = o;
+    }
+    return best;
+}
+
+static void type_of(u32 p) {        // of what is in front of the . -> or :: at p
+    const char *q = def.q, *a, *b, *e, *x, *y;
+    u32 n = def.n, z = p, w, d;
+    if (z && buf[z - 1] == ']') while (z && buf[--z] != '[') ;
+    for (w = z; w && isw(buf[w - 1]); ) w--;
+    if (w == z) return;
+    def.q = def.type = buf + w;
+    def.n = def.tn = z - w;
+    def.member = 0;
+    d = buf[p] == ':' ? NONE : scope_def(w);
+    z = d + def.n;
+    def.q = q;
+    def.n = n;
+    def.member = 1;
+    if (d == NONE) return;          // a type itself
+    a = bol(buf, buf + d);
+    e = eol(buf + d, buf + len());
+    b = skip(buf + z, e, " ");
+    char c = b < e ? *b : 0, c1 = e - b > 1 ? b[1] : 0;
+    if ((c == ':' && c1 != '=') || (lang->fl & USETAB && c && c != ':' && c != '=')) def.type = skip(b, e, ": &*'?");       // it comes behind the name
+    else {
+        for (x = buf + d; x > a && strchr(" *&", x[-1]); ) x--;
+        while (x > a && x[-1] == ',') {             // int a, b
+            for (x--; x > a && !strchr(",({;", x[-1]); ) x--;
+            for (y = x = skip(x, e, " "); y < buf + d && *y != ',' && *y != '='; y++) if (isw(*y) && (y == x || !isw(y[-1]))) def.type = y;
+            for (x = def.type; x > a && strchr(" *&", x[-1]); ) x--;
+        }
+        if (x > a && x[-1] == '}') def.decl = a;    // struct { ... } x;
+        for (def.type = x; def.type > a && isw(def.type[-1]); ) def.type--;
+        if ((def.type == x || word(&words, def.type, (u32)(x - def.type), 0) == KEY) && (c == ':' || c == '=')) {       // let x = new T
+            def.type = skip(b, e, ":= &");
+            if (e - def.type > 4 && !memcmp(def.type, "new ", 4)) def.type += 4;
+        }
+    }
+    for (def.tn = 0; def.type + def.tn < e && isw(def.type[def.tn]); ) def.tn++;
+}
+
 static void read_src(struct src *f) {
     const char *path = paths.p + f->path;
     struct stat st;
@@ -2445,6 +2700,7 @@ static void read_src(struct src *f) {
     if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size <= MAXSRCLEN) {
         f->at = texts.n;
         if (name && !isnew && st.st_dev == disk.st_dev && st.st_ino == disk.st_ino) {
+            f->got = 2;
             if (len() <= MAXSRCLEN) sadd(&texts, span(0, len()), len());        // as it is now, not as saved
         } else {
             size_t want_ = texts.n + (size_t)st.st_size;
@@ -2503,7 +2759,7 @@ static void add_hit(u32 score, u32 src, u32 at, u32 n, int kind) {
 
 static void name_hits(void) {
     nterm = 0;
-    gofold = folds(goq.p, (u32)goq.n);
+    gofold = !exact && folds(goq.p, (u32)goq.n);
     for (u32 i = 0, j; i < goq.n && nterm < 8; i = j + 1) {
         for (j = i; j < goq.n && goq.p[j] != ' '; ) j++;
         if (j == i) continue;
@@ -2512,7 +2768,7 @@ static void name_hits(void) {
         term[nterm++].mask = letters(goq.p + i, j - i);
     }
     nhits = pick = hittop = nextsrc = 0;
-    for (u32 f = 0; f < nsrc; f++) {
+    for (u32 f = 0; f < nsrc && !exact; f++) {
         const char *path = paths.p + srcs[f].path, *base = strrchr(path, '/');
         u32 n = (u32)strlen(path), b = base ? (u32)(base - path) + 1 : 0, sum = 0, t = 0, v = 1;
         for (; t < nterm && v; t++) {
@@ -2524,8 +2780,22 @@ static void name_hits(void) {
     }
 }
 
+static void def_hits(u32 f) {       // where another file defines it
+    struct src *x = &srcs[f];
+    if (lang_for(paths.p + x->path) != lang) return;
+    if (!x->got) read_src(x);
+    const char *t = texts.p + x->at;
+    int inner;
+    for (u32 o = 0; x->got == 1 && (o = next_name(t, o, x->n, def.q, def.n)) != NONE; o += def.n) {
+        int k = defines(t, x->n, o, lang, &inner);
+        if (k == 1 && o && t[o - 1] == '.') k = 2;      // self.x =
+        if (k > 1 && k >= exact) add_hit((u32)k, f, o, def.n, INSYM);
+    }
+}
+
 static void text_hits(u32 f) {
     struct src *x = &srcs[f];
+    if (exact) { def_hits(f); return; }
     if (!x->got) read_src(x);
     if (!nterm || !x->n) return;
     const char *path = paths.p + x->path, *s = texts.p + x->at, *e = s + x->n;
@@ -2618,8 +2888,6 @@ static void draw_hit(const struct hit *h, int on) {     // what was found, then 
     if (on) for (; w < (u32)cols; w++) sputs(&row, " ");
 }
 
-static const char *bol(const char *t, const char *p) { const char *q = memrchr(t, '\n', (size_t)(p - t)); return q ? q + 1 : t; }
-
 static void draw_preview(const struct hit *h, int from) {       // the lines around a hit, in rows from..rows
     static u8 *c;
     static u32 ccap;
@@ -2686,18 +2954,29 @@ static void draw_hits(void) {
     out.n = 0;
 }
 
-static void go_to(void) {
+static int go_to(int defs) {        // defs: what exact gets, 0: there are none
     static str path, where;
     u32 a, b;
-    int fresh = 1, jump = 0;
+    int fresh = 1, jump = 0, none = 0;
     goq.n = 0;
-    if (selrange(&a, &b) && b - a < 200 && !memchr(span(a, b), '\n', b - a)) sadd(&goq, span(a, b), b - a);
+    exact = defs;
+    if (exact) sadd(&goq, def.q, def.n);
+    else if (selrange(&a, &b) && b - a < 200 && !memchr(span(a, b), '\n', b - a)) sadd(&goq, span(a, b), b - a);
     if (!git_files()) walk();
     pr = &goq;
-    prlabel = "Go to: ";
+    prlabel = exact ? "Definition: " : "Go to: ";
     listing = stale = 1;
+    if (exact) {                    // a list only if it takes long or there is a choice
+        for (int i = 0, more = 1; more; i++) {
+            more = go_work();
+            if (more && poll(&(struct pollfd){ 0, POLLIN, 0 }, 1, 0)) break;
+            if (more && i > 10) draw();
+        }
+        none = !nhits && nextsrc == nsrc;
+        jump = nextsrc == nsrc && nhits && (nhits == 1 || hits[0].score > hits[1].score);
+    }
     idle = go_work;
-    while (!jump) {
+    while (!jump && !none) {
         int k = key();
         u32 page = hitrows, end = nhits ? nhits - 1 : 0;
         if (k == K_ESC || k == C('q') || k == C('c') || k == C('p')) break;
@@ -2717,7 +2996,7 @@ static void go_to(void) {
             }
         } else {
             if (fresh && goq.n && (k == K_TEXT || k == K_PASTE || k == 0x7f)) { goq.n = 0; stale = 1; }
-            if (prkey(k)) stale = 1;
+            if (prkey(k)) { stale = 1; exact = 0; prlabel = "Go to: "; }
             fresh = 0;
         }
     }
@@ -2741,6 +3020,37 @@ static void go_to(void) {
     syms = NULL;
     nsrc = csrc = nsym = csym = nhits = 0;
     if (jump) open_file(path.p, where.p);
+    return !none;
+}
+
+static void definition(u32 p) {     // of the name at p
+    static str s;
+    u32 a = p, e = p, op, to = NONE;
+    int how = 0;
+    while (a && isw(at(a - 1))) a--;
+    while (e < len() && isw(at(e))) e++;
+    gap_to(len());
+    if (a == e || (buf[a] >= '0' && buf[a] <= '9') || word(&words, buf + a, e - a, lang->fl & NOCASE) == KEY) { say("No name here"); return; }
+    memset(&def, 0, sizeof def);
+    def.q = buf + a;
+    def.n = e - a;
+    op = a && buf[a - 1] == '.' ? 1 : a > 1 && (!memcmp(buf + a - 2, "->", 2) || !memcmp(buf + a - 2, "::", 2)) ? 2 : 0;
+    s.n = 0;
+    sadd(&s, def.q, def.n);
+    sadd(&s, "", 1);
+    if (op) { def.member = 1; type_of(a - op); } else to = scope_def(a);
+    if (to == NONE) {
+        to = file_def(a, &how);
+        if (how < (def.tn ? 4 : 3) && go_to(how + 1)) return;
+    }
+    if (to == NONE) say("No definition of %s found", s.p);
+    else if (to == a) say("%s is defined here", s.p);
+    else {
+        if (nback == sizeof back / sizeof *back) memmove(back, back + 1, --nback * sizeof *back);
+        back[nback++] = p;
+        go(to, 0);
+        say("Esc leads back");
+    }
 }
 
 static void mouse(void) {
@@ -2754,8 +3064,9 @@ static void mouse(void) {
     u32 p = move_rows(&l, &k, my > 0 ? my - 1 : 0) ? offat(l, k, x > 0 ? (u32)x : 0) : len();
     if (mup) {
         char *u = down == 2 ? link_at(p) : NULL;
+        int follows = down == 2 && code();
         down = 0;
-        if (u) open_link(u);
+        if (u) open_link(u); else if (follows) { follow = 1; definition(p); }
         return;
     }
     if ((mb & 3) != 0 || (!(mb & 32) && my > rows)) return;
@@ -2787,7 +3098,7 @@ static void mouse(void) {
         else if (my <= 1) move_rows(&top, &topk, -1);
         return;
     }
-    if (mb & 16 && link_at(p)) { down = 2; return; }    // Ctrl: opens when released
+    if (mb & 16 && (code() || link_at(p))) { down = 2; return; }    // Ctrl: opens when released
     long long t = now_ms();
     clicks = t - last < 400 && p == lastp ? clicks % 3 + 1 : 1;
     last = t;
@@ -2825,7 +3136,9 @@ static int handle(int k) {          // 0: quit
     case K_TEXT: put(kt, kn, TYPE); break;
     case K_PASTE: put(kt, fix_newlines(kt, kn), OTHER); break;
     case K_MOUSE: mouse(); break;
-    case K_ESC: if (!selrange(&x, &y)) return !leave(); sel = 0; break;
+    case K_ESC:
+        if (selrange(&x, &y)) sel = 0; else if (nback) go(back[--nback], 0); else return !leave();
+        break;
     case K_UP: vert(-1, k); break;
     case K_DOWN: vert(1, k); break;
     case K_PGUP: move_rows(&top, &topk, 1 - rows); vert(1 - rows, k); break;
@@ -2863,7 +3176,7 @@ static int handle(int k) {          // 0: quit
     case C('v'): paste(); break;
     case C('a'): anchor = 0; cur = len(); sel = 1; follow = 0; break;
     case C('f'): search(); break;
-    case C('p'): go_to(); break;
+    case C('p'): go_to(0); break;
     case C('w'):
         wrap = !wrap;
         want = -1;
@@ -2871,12 +3184,7 @@ static int handle(int k) {          // 0: quit
         d1 = UINT32_MAX;
         say(wrap ? "Long lines are wrapped" : "Long lines are not wrapped");
         break;
-    case C('n'):
-        map = !map;
-        want = -1;
-        say(!map ? "Map hidden" : cols < gw + MAPW + 1 + 80 ? "The map needs a wider window" : "Map shown");
-        break;
-    case C('o'): if ((u = cur_link())) open_link(u); else say("No link here"); break;
+    case C('o'): if ((u = cur_link())) open_link(u); else if (code()) definition(cur); else say("No link here"); break;
     }
     return 1;
 }
