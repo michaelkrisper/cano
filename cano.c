@@ -3318,7 +3318,7 @@ static void put_size(str *o, const char *path) {    // SI units, rounded up, alw
     if (stat(path, &st) || !S_ISREG(st.st_mode)) { sputs(o, "       "); return; }
     unsigned long long t = ((unsigned long long)st.st_size + 99) / 100;     // tenths
     for (u = units; t > 9990; t = (t + 999) / 1000) u++;
-    if (u > units && t < 100) fmt(o, "%*u.%u%s", 3, (u32)t / 10, (u32)t % 10, *u);
+    if (u > units && t < 100 && t % 10) fmt(o, "%*u.%u%s", 3, (u32)t / 10, (u32)t % 10, *u);
     else fmt(o, "%*u%s", 5, (u32)(t + 9) / 10, *u);
 }
 

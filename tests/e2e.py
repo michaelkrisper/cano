@@ -373,7 +373,7 @@ def go_to():
     t = Term([], cwd=d); t.keys(P, 'screen\r'); t.wait(lambda: 'screen.c' in t.status()); t.keys(ESC); eq(t.code(), 0)     # nothing to come back to
     t, r = find('draw', rows=6); t.keys(DOWN * 9, '\x1b[5~', '\x1b[<64;5;1M', '\x1b[<0;5;5M', '\x1b[<0;5;5m'); eq(t.hits()[0], 'Go to'); t.keys('\x1b[<0;5;5M', '\x1b[<0;5;5m'); t.wait(lambda: 'Line' in t.status()); assert 'Go to' not in t.status() or '^P' in t.status(); t.keys(ESC, ESC, ESC); eq(t.code(), 0)
     d += '/sizes'; os.makedirs(d); want = {}
-    for i, (n, w) in enumerate([(0, '0kB'), (1, '1kB'), (1000, '1kB'), (1001, '2kB'), (999000, '999kB'), (999001, '1.0MB'), (3050000, '3.1MB'), (12 * 10**6, '12MB'), (5 * 10**9, '5.0GB')]):
+    for i, (n, w) in enumerate([(0, '0kB'), (1, '1kB'), (1000, '1kB'), (1001, '2kB'), (999000, '999kB'), (999001, '1MB'), (1000001, '1.1MB'), (3050000, '3.1MB'), (12 * 10**6, '12MB'), (5 * 10**9, '5GB')]):
         put('', d + f'/f{i}'); os.truncate(d + f'/f{i}', n); want[f'f{i}'] = w
     os.symlink('nowhere', d + '/gone'); put('needle\n', d + '/t.txt')
     for c in 42, 100:
