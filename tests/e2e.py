@@ -160,11 +160,11 @@ class Term:
     def selected(s):
         return '\n'.join(''.join(c for c, i in zip(r, v) if i and c) for r, v in zip(s.scr[:-1], s.inv[:-1]) if any(v))
 
-    def hits(s):                    # what the list of ^P shows: its title, what was typed and the hits
+    def hits(s, sizes=False):       # what the list of ^P shows: its title, what was typed and the hits
         x = s.text(); m = re.match('[╭┌]─ (.*?) ─', x[0])
         if not m: return x[0].split(':')[0], x[0].split(': ', 1)[-1].split('  ')[0], [re.sub('  +', '  ', l[4:]) for l in x[1:] if l]
-        end = next(i for i, l in enumerate(x[3:], 3) if l[0] in '├╰└')
-        return m[1], re.split('  +| │', x[1][4:])[0], [re.sub('  +', '  ', l[1:-1].strip(' ▌')[2:]) for l in x[3:end] if l[1:-1].strip() and 'Nothing found' not in l]
+        end = next(i for i, l in enumerate(x[3:], 3) if l[0] in '├╰└'); size = r'  [\d.]+[kMG]B$' if m[1] == 'Go to' and not sizes else '$'
+        return m[1], re.split('  +| │', x[1][4:])[0], [re.sub(size, '', re.sub('  +', '  ', l[1:-1].strip(' ▌')[2:])) for l in x[3:end] if l[1:-1].strip() and 'Nothing found' not in l]
     def searched(s): return s.wait(lambda: ' files' in ''.join(s.text()[:2]) and not re.search('[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]', ''.join(s.text()[:2])))
     def preview(s):                 # the title of the lower half and its rows
         x = s.text(); i = next(i for i, l in enumerate(x[3:], 3) if l[0] == '├')
@@ -372,6 +372,14 @@ def go_to():
     t.keys(BS * 5 + 'how\r'); assert 'Line 3/' in t.status(), t.status(); t.keys(ESC, 'n'); eq(t.code(), 0)
     t = Term([], cwd=d); t.keys(P, 'screen\r'); t.wait(lambda: 'screen.c' in t.status()); t.keys(ESC); eq(t.code(), 0)     # nothing to come back to
     t, r = find('draw', rows=6); t.keys(DOWN * 9, '\x1b[5~', '\x1b[<64;5;1M', '\x1b[<0;5;5M', '\x1b[<0;5;5m'); eq(t.hits()[0], 'Go to'); t.keys('\x1b[<0;5;5M', '\x1b[<0;5;5m'); t.wait(lambda: 'Line' in t.status()); assert 'Go to' not in t.status() or '^P' in t.status(); t.keys(ESC, ESC, ESC); eq(t.code(), 0)
+    d += '/sizes'; os.makedirs(d); want = {}
+    for i, (n, w) in enumerate([(0, '0kB'), (1, '1kB'), (1000, '1kB'), (1001, '2kB'), (999000, '999kB'), (999001, '1.0MB'), (3050000, '3.1MB'), (12 * 10**6, '12MB'), (5 * 10**9, '5.0GB')]):
+        put('', d + f'/f{i}'); os.truncate(d + f'/f{i}', n); want[f'f{i}'] = w
+    os.symlink('nowhere', d + '/gone'); put('needle\n', d + '/t.txt')
+    for c in 42, 100:
+        t = Term([], cwd=d, cols=c, rows=40); t.keys(P, 'f'); t.searched(); eq(dict(x.split('  ') for x in t.hits(True)[2]), want); eq([len(l) for l in t.text()], [c] * 41)
+        t.keys(BS, 'needle'); t.searched(); eq(t.hits(True)[2], ['needle  t.txt:1  1kB']); t.keys(BS * 6, 'gone'); t.searched(); eq(t.hits(True)[2], ['gone']); t.keys(ESC, ESC); eq(t.code(), 0)
+    t = Term([], cwd=d, cols=41, rows=40); t.keys(P, 'needle'); t.searched(); eq(t.hits(True)[2], ['needle  t.txt:1']); t.keys(ESC, ESC); eq(t.code(), 0)     # no room
 @test
 def definition():
     d = os.path.join(D, 'def'); os.makedirs(d + '/sub'); O, F12 = ctrl('o'), '\x1b[24~'

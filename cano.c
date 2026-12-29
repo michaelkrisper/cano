@@ -3312,6 +3312,16 @@ static void draw_rule(int r, int which, const char *title, const char *right) { 
     flush_row(r);
 }
 
+static void put_size(str *o, const char *path) {    // SI units, rounded up, always 7 cells: "    5kB", "  3.1MB"
+    static const char *const units[] = { "kB", "MB", "GB", "TB", "PB", "EB" }, *const *u;
+    struct stat st;
+    if (stat(path, &st) || !S_ISREG(st.st_mode)) { sputs(o, "       "); return; }
+    unsigned long long t = ((unsigned long long)st.st_size + 99) / 100;     // tenths
+    for (u = units; t > 9990; t = (t + 999) / 1000) u++;
+    if (u > units && t < 100) fmt(o, "%*u.%u%s", 3, (u32)t / 10, (u32)t % 10, *u);
+    else fmt(o, "%*u%s", 5, (u32)(t + 9) / 10, *u);
+}
+
 static void draw_hit(const struct hit *h, int on, u32 W) {     // what was found, on the right where it is
     static u8 c[512], mark[512];    // colour per byte, is it part of the match?
     static str where, end;
@@ -3341,7 +3351,8 @@ static void draw_hit(const struct hit *h, int on, u32 W) {     // what was found
         else for (const char *p = s; (p = seek(p, (size_t)(s + n - p), term[t].q, term[t].n, gofold)); p += term[t].n) memset(mark + (p - s), 1, term[t].n);
     }
     for (u32 i = 0; i < n; i++) if (i && ((u8)s[i] & 0xc0) == 0x80) c[i] = c[i - 1]; else if (mark[i]) c[i] = MATCH;
-    u32 lw = W < 24 ? 0 : puttail(&end, where.p, (u32)where.n, W / 2), room = W > lw + 7 ? W - lw - 7 : 0, w = 0;
+    u32 sw = exact || W < 40 ? 0 : 7, lw = W < 24 ? 0 : puttail(&end, where.p, (u32)where.n, W / 2 - sw) + sw, room = W > lw + 7 ? W - lw - 7 : 0, w = 0;
+    if (sw) put_size(&end, path);
     ground = on ? 237 : 0;
     style("39");
     ink(PINK);
