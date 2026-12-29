@@ -1326,6 +1326,15 @@ static void style(const char *s) {
 
 static void ink(int t) { fmt(&row, "\033[38;5;%um", tone(t)); }
 
+static u32 shade(u32 x, u32 w) {    // colour of column x in something of this width, from pink to cyan
+    static const u8 ramp[][7] = { { 213, 177, 141, 105, 75, 81, 87 }, { 163, 127, 91, 57, 26, 25, 31 } };
+    return ramp[light][x * 7 / w];
+}
+
+static void hue(u32 x, u32 w) { style("39"); fmt(&row, "\033[38;5;%um", shade(x, w)); }
+
+static void pill(u32 c) { fmt(&row, "\033[0;1;48;5;%u;38;5;%um", c, light ? 231u : 232u); }    // text on a coloured ground. 16 is not black in every theme
+
 static void set_attr(int a) {
     if (a == SELECTED) { if (hotsel) fmt(&row, "\033[0;1;38;5;%u;7m", tone(HOT)); else sputs(&row, "\033[0;7m"); }
     else if (a == ODD) style("31;7");
@@ -1473,77 +1482,91 @@ static void draw_map(u32 n) {
     }
 }
 
-static u32 put_keys(u32 room) {
-    // All keys are always shown, the last ones only in code, ^O also on a link. If there is little room, the last labels
-    // go first; 0: not even the keys fit.
+static u32 put_keys(u32 x, u32 room) {      // at the right end of the room, which begins in column x
+    // All keys are always shown, the last ones only in code. If there is little room, the last labels go first;
+    // 0: not even the keys fit. ^O for a link comes in front, so that the others stay where they are.
     static const char *const keys[][2] = {
-        { " ^S", " Save" }, { " ^Q", " Quit" }, { " ^F", " Find" }, { " ^P", " Go to" }, { " ^Z", " Undo" }, { " ^Y", " Redo" },
-        { " ^X", " Cut" }, { " ^C", " Copy" }, { " ^V", " Paste" }, { " ^W", " Wrap" },
-        { " ^O", " Open" }, { " ^O", " Definition" }, { " ^U", " Usages" }, { " ^␣", " Complete" },
+        { "^O", " Open" }, { "^S", " Save" }, { "^Q", " Quit" }, { "^F", " Find" }, { "^P", " Go to" }, { "^Z", " Undo" }, { "^Y", " Redo" },
+        { "^X", " Cut" }, { "^C", " Copy" }, { "^V", " Paste" }, { "^W", " Wrap" }, { "^O", " Definition" }, { "^U", " Usages" }, { "^␣", " Complete" },
     };
     enum { KEYS = sizeof keys / sizeof *keys };
-    u32 last = KEYS - 4, nk = last, need = 2 + 3 * nk, k = 0, prog = (u32)code(), more = prog ? 3 : cur_link() != NULL;
+    u32 n = KEYS - 3, need = 2 + 3 * (n - 1), spare = lang && lang->fl & MD ? 3 : 0, k = 1, l;
     if (need > room) return 0;
-    if (need + 3 * more <= room) { nk += more; need += 3 * more; }
-    for (u32 l; k < nk && need + (l = (u32)strlen(keys[k < last ? k : k + prog][1])) <= room; k++) need += l;
-    sputs(&row, "  ");
-    for (u32 i = 0; i < nk; i++) {
-        const char *const *key = keys[i < last ? i : i + prog];
-        ink(BLUE);
-        sputs(&row, kitty && key[0][2] == 'P' ? " ⇧⇧" : key[0]);
+    if (code() && need + 9 <= room) { n = KEYS; need += 9; }
+    for (; k < n && need + spare + (l = (u32)strlen(keys[k][1])) <= room; k++) need += l;
+    int open = need + 3 <= room && cur_link(), full = need + 8 <= room;
+    if (open) need += full ? 8 : 3;
+    for (u32 i = need; i <= room; i++, x++) sputs(&row, " ");
+    for (u32 i = !open; i < n; i++) {
+        const char *label = (i ? i < k : full) ? keys[i][1] : "";
+        sputs(&row, " ");
+        ground = 240;
+        hue(x + 1, (u32)cols);
+        sputs(&row, kitty && keys[i][0][1] == 'P' ? "⇧⇧" : keys[i][0]);
+        ground = 236;
+        style("39");
         ink(DIM);
-        if (i < k) sputs(&row, key[1]);
+        sputs(&row, label);
+        x += 3 + (u32)strlen(label);
     }
-    return need;
+    sputs(&row, " ");
+    return room;
 }
 
 static u32 draw_status(u32 cl) {
+    enum { METER = 14 };                // cells that show how far down the cursor is, 2 per colour
     u32 w = 0, W = (u32)cols, curx = 0;
     ground = 236;
-    style("1");
-    ink(PINK);
+    pill(tone(PINK));
+    if (W > 1) { sputs(&row, " "); w = 1; }
     if (pr) {
-        w = putcells(&row, prlabel, (u32)strlen(prlabel), W);
+        w += putcells(&row, prlabel, (u32)strlen(prlabel), W - w);
         style("39");
+        if (w < W) { sputs(&row, " "); w++; }
         w += puttail(&row, pr->p, (u32)pr->n, W > w ? W - w - 1 : 0);
         curx = w + 1;
         if (msg[0] && w + width(msg) + 4 < W) { sputs(&row, "   "); ink(DIM); w += 3 + putcells(&row, msg, (u32)strlen(msg), W); }
     } else {
         static str right;
         const char *nm = name ? name : "[New]";
-        u32 n = nlines();
+        u32 n = nlines(), keys = 0;
         if (width(nm) > W / 3 && strrchr(nm, '/')) nm = strrchr(nm, '/') + 1;
         right.n = 0;
-        fmt(&right, "Line %u/%u ", n, n);       // widest, so that the labels stay put
+        fmt(&right, " Line %u/%u ", n, n);      // widest, so that the labels stay put
         u32 rw = (u32)right.n;
-        sputs(&row, "▌\033[39m");
-        w = 1 + putcells(&row, nm, (u32)strlen(nm), W > 4 ? W - 4 : 0);
+        w += putcells(&row, nm, (u32)strlen(nm), W > 5 ? W - 5 : 0);
+        if (w < W) { sputs(&row, " "); w++; }
+        style("39");
         u32 room = W > w + rw + 3 ? W - w - rw - 3 : 0;
         if (modified()) { ink(HOT); sputs(&row, console ? " *" : " ●"); w += 2; }
         style("39");
         if (msg[0]) {
-            sputs(&row, "   ");
+            sputs(&row, "  ");
             ink(HOT);
-            w += 3 + putcells(&row, msg, (u32)strlen(msg), W > w + 3 ? W - w - 3 : 0);
-        } else if (!bar || !keysup) w += put_keys(room);
+            w += 2 + putcells(&row, msg, (u32)strlen(msg), W > w + 2 ? W - w - 2 : 0);
+        } else if (!bar || !keysup) w += keys = put_keys(w, room);
         right.n = 0;
-        fmt(&right, "Line %u/%u ", cl + 1, n);
+        fmt(&right, " Line %u/%u ", cl + 1, n);
         rw = (u32)right.n;
         style("39");
         if (w + rw + 1 <= W) {
-            for (; w + rw < W; w++) sputs(&row, " ");
+            u32 m = !keys && w + rw + METER + 3 <= W ? METER : 0, at = n > 1 ? 1 + (u32)((size_t)cl * (METER - 1) / (n - 1)) : METER;
+            for (; w + rw + m + !!m < W; w++) sputs(&row, " ");
+            for (u32 i = 0; i < m; i++) {
+                if (i == at) fmt(&row, "\033[38;5;%um", grey(241)); else if (i < at && i % 2 == 0) hue(i, METER);
+                sputs(&row, console ? "─" : "━");
+            }
+            style("39");
+            if (m) sputs(&row, " ");
+            pill(shade(6, 7));
             sadd(&row, right.p, right.n);
-            w += rw;
+            style("39");
+            w = W;
         }
     }
     for (; w < W; w++) sputs(&row, " ");
     ground = 0;
     return curx;
-}
-
-static void hue(u32 x, u32 w) {     // colour of a frame of this width in column x
-    static const u8 ramp[][7] = { { 213, 177, 141, 105, 75, 81, 87 }, { 163, 127, 91, 57, 26, 25, 31 } };
-    fmt(&row, "\033[0;38;5;%um", (u32)ramp[light][x * 7 / w]);
 }
 
 static const char *corner(int which, int right) {       // which: 0 top, 1 between, 2 bottom
@@ -1607,13 +1630,14 @@ static int offered(int m, int i) {
 
 static u32 title_at(int m) { u32 x = 0; while (m--) if (offered(m, 0)) x += (u32)strlen(menus[m][0].name) + 1; return x; }
 
-static void put_label(const char *s) {
+static void put_label(const char *s, u32 c) {       // c: colour of the letter that chooses, 0: that of the others
     for (; *s; s++) {
         int key = *s == '&';
         s += key;
         if (key) sputs(&row, "\033[4m");
+        if (key && c) fmt(&row, "\033[38;5;%um", c);
         sadd(&row, s, 1);
-        if (key) sputs(&row, "\033[24m");
+        if (key) sputs(&row, c ? "\033[24;39m" : "\033[24m");
     }
 }
 
@@ -1621,16 +1645,15 @@ static void draw_bar(void) {
     ground = 236;
     for (int m = 0; m < MENUS; m++) {
         if (!offered(m, 0)) continue;
-        ground = m == menu ? 240 : 236;
-        style(m == menu ? "1" : "39");
+        u32 c = shade(title_at(m), (u32)cols);
+        if (m == menu) pill(c); else style("39");
         sputs(&row, " ");
-        put_label(menus[m][0].name);
+        put_label(menus[m][0].name, m == menu ? 0 : c);
         sputs(&row, " ");
     }
-    ground = 236;
     style("39");
     u32 x = title_at(MENUS);
-    x += keysup = x < (u32)cols ? put_keys((u32)cols - x) : 0;
+    x += keysup = x < (u32)cols ? put_keys(x, (u32)cols - x) : 0;
     for (; x < (u32)cols; x++) sputs(&row, " ");
     ground = 0;
 }
@@ -1658,7 +1681,7 @@ static void draw_entry(u32 r) {     // or the edge above or below them
     if (!i) { box_edge(x, w, r ? 2 : 0); return; }
     box_begin(x, w, i == entry);
     fmt(&row, "%s ", e->k != C('w') || !wrap ? " " : console ? "x" : "✓");
-    put_label(e->name);
+    put_label(e->name, tone(PINK));
     for (u32 n = (u32)strlen(e->name) + 7; n < w; n++) sputs(&row, " ");
     ink(DIM);
     fmt(&row, "%s ", e->key);

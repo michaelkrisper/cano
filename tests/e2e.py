@@ -328,9 +328,9 @@ def links():
     put('', log); t = Term([a], rows=10, cols=160, env={'PATH': os.path.join(D, 'bin') + ':/usr/bin:/bin'})
     at = lambda s: t.text()[0].index(s) + 1
     click = lambda x, b=16: t.keys(f'\x1b[<{b};{x};1M', f'\x1b[<{b};{x};1m')
-    assert '^O Open' in t.top(), t.top(); t.keys(ctrl('o')); eq(opened(), ['https://a.b/?q=1&r=2'])
+    assert '^O Open' in t.top(), t.top(); keys = t.top().index('^S'); t.keys(ctrl('o')); eq(opened(), ['https://a.b/?q=1&r=2'])
     click(at('https') + 3); eq(opened(), ['https://a.b/?q=1&r=2']); click(at('[i]') + 1); eq(opened(), [os.path.join(D, 'p.png')])
-    click(at('https') + 3, 0); click(at(' end') + 2); eq(opened(), []); assert '^O' not in t.top(), t.top()
+    click(at('https') + 3, 0); click(at(' end') + 2); eq(opened(), []); assert '^O' not in t.top(), t.top(); eq(t.top().index('^S'), keys)      # the others stay
     click(at('[n]')); assert 'No such file' in t.status(), t.status(); click(at('[j]')); assert 'Not opened' in t.status(), t.status()
     t.keys(CHOME, 'X'); click(at('[s]')); t.wait(lambda: 'b c.md' in t.status()); eq(t.text()[0].split(), ['43', '#', 'Two']); assert t.shown
     t.keys(CHOME, DOWN, ctrl('o')); t.wait(lambda: 'a.md ' in t.status()); assert t.text()[0].startswith('  1 [w]'), t.text()[0]     # as on disk
@@ -554,7 +554,7 @@ def minimap():
 def shortcuts():
     put('a\n')
     for cols in 60, 80, 100, 160:
-        t = Term([F], cols=cols); s = t.top(); eq([k for k in 'SQFPZYXCVW' if '^' + k not in s], [], s); assert '^S Save' in s or cols < 80, s
+        t = Term([F], cols=cols); s = t.top(); eq([k for k in 'SQFPZYXCVW' if '^' + k not in s], [], s); assert '^S Save' in s or cols < 80, s; assert re.search(r'\S $', s), s; eq((len(s), t.status().count('━')), (cols, 14))
         t.keys('\r'); eq(t.top(), s); assert '^' not in t.status() and t.status().endswith(' Line 2/3'), t.status(); t.keys(QUIT, 'n'); eq(t.code(), 0)
     eq([k for k in ('Quit', 'Find', 'Go to', 'Undo', 'Redo', 'Cut', 'Copy', 'Paste', 'Wrap') if k not in s], [], s)
     put('int a;\n', F + '.c'); t = Term([F + '.c'], cols=80); eq([k for k in 'SQFPZYXCVWOU␣' if '^' + k not in t.top()], [], t.top()); assert '^' not in t.status(), t.status()
