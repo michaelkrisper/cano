@@ -9,7 +9,7 @@
 // Screen: each row is built in memory and sent only if its hash changed. A line that is
 // too long takes several rows (^W). Where they break is worked out when needed, not stored.
 //
-// Menu: the table menus[], the first row of the screen (bar). An entry is just the key it stands for.
+// Menu: the table menus[], the first row of the screen (bar), the keys beside it. An entry is just the key it stands for.
 //
 // Colours: the 8 of the terminal for the text, greys and a few others for the rest. The greys are
 // mirrored (grey()) if the terminal says that its background is bright (OSC 11).
@@ -1262,6 +1262,7 @@ static void term_init(void) {
 // ---- drawing ---------------------------------------------------------------
 
 static int height, bar;             // rows of the terminal, of the menu above the text
+static u32 keysup;                  // width of the keys beside the menu, 0: they are in the status line
 static int rows, cols, gw;          // text rows, columns, gutter width
 static u32 top, topk, left;         // topk: row of the line top that comes first
 static int follow = 1;              // bring the cursor into view on the next draw
@@ -1472,14 +1473,31 @@ static void draw_map(u32 n) {
     }
 }
 
-static u32 draw_status(u32 cl) {
-    // All keys are always shown, the last ones only in code, ^O also on a link. If the line is short, the last labels go first.
+static u32 put_keys(u32 room) {
+    // All keys are always shown, the last ones only in code, ^O also on a link. If there is little room, the last labels
+    // go first; 0: not even the keys fit.
     static const char *const keys[][2] = {
         { " ^S", " Save" }, { " ^Q", " Quit" }, { " ^F", " Find" }, { " ^P", " Go to" }, { " ^Z", " Undo" }, { " ^Y", " Redo" },
         { " ^X", " Cut" }, { " ^C", " Copy" }, { " ^V", " Paste" }, { " ^W", " Wrap" },
         { " ^O", " Open" }, { " ^O", " Definition" }, { " ^U", " Usages" }, { " ^␣", " Complete" },
     };
     enum { KEYS = sizeof keys / sizeof *keys };
+    u32 last = KEYS - 4, nk = last, need = 2 + 3 * nk, k = 0, prog = (u32)code(), more = prog ? 3 : cur_link() != NULL;
+    if (need > room) return 0;
+    if (need + 3 * more <= room) { nk += more; need += 3 * more; }
+    for (u32 l; k < nk && need + (l = (u32)strlen(keys[k < last ? k : k + prog][1])) <= room; k++) need += l;
+    sputs(&row, "  ");
+    for (u32 i = 0; i < nk; i++) {
+        const char *const *key = keys[i < last ? i : i + prog];
+        ink(BLUE);
+        sputs(&row, kitty && key[0][2] == 'P' ? " ⇧⇧" : key[0]);
+        ink(DIM);
+        if (i < k) sputs(&row, key[1]);
+    }
+    return need;
+}
+
+static u32 draw_status(u32 cl) {
     u32 w = 0, W = (u32)cols, curx = 0;
     ground = 236;
     style("1");
@@ -1493,7 +1511,7 @@ static u32 draw_status(u32 cl) {
     } else {
         static str right;
         const char *nm = name ? name : "[New]";
-        u32 n = nlines(), nk = KEYS - 4, need = 2 + 3 * nk, k = 0;
+        u32 n = nlines();
         if (width(nm) > W / 3 && strrchr(nm, '/')) nm = strrchr(nm, '/') + 1;
         right.n = 0;
         fmt(&right, "Line %u/%u ", n, n);       // widest, so that the labels stay put
@@ -1503,24 +1521,11 @@ static u32 draw_status(u32 cl) {
         u32 room = W > w + rw + 3 ? W - w - rw - 3 : 0;
         if (modified()) { ink(HOT); sputs(&row, console ? " *" : " ●"); w += 2; }
         style("39");
-        u32 last = KEYS - 4, prog = (u32)code(), more = prog ? 3 : cur_link() != NULL;
-        if (need + 3 * more <= room) { nk += more; need += 3 * more; }
         if (msg[0]) {
             sputs(&row, "   ");
             ink(HOT);
             w += 3 + putcells(&row, msg, (u32)strlen(msg), W > w + 3 ? W - w - 3 : 0);
-        } else if (need <= room) {
-            for (u32 l; k < nk && need + (l = (u32)strlen(keys[k < last ? k : k + prog][1])) <= room; k++) need += l;
-            sputs(&row, "  ");
-            for (u32 i = 0; i < nk; i++) {
-                const char *const *key = keys[i < last ? i : i + prog];
-                ink(BLUE);
-                sputs(&row, kitty && key[0][2] == 'P' ? " ⇧⇧" : key[0]);
-                ink(DIM);
-                if (i < k) sputs(&row, key[1]);
-            }
-            w += need;
-        }
+        } else if (!bar || !keysup) w += put_keys(room);
         right.n = 0;
         fmt(&right, "Line %u/%u ", cl + 1, n);
         rw = (u32)right.n;
@@ -1624,7 +1629,9 @@ static void draw_bar(void) {
     }
     ground = 236;
     style("39");
-    for (u32 x = title_at(MENUS); x < (u32)cols; x++) sputs(&row, " ");
+    u32 x = title_at(MENUS);
+    x += keysup = x < (u32)cols ? put_keys((u32)cols - x) : 0;
+    for (; x < (u32)cols; x++) sputs(&row, " ");
     ground = 0;
 }
 
@@ -1698,7 +1705,7 @@ static void draw_name(u32 r);
 
 static void draw(void) {
     static u32 ptop, ptopk, pleft, pcl, pmate;      // as drawn last time
-    static int pgw, pmarked, pmenu;
+    static int pgw, pmarked;
     int all = resized;
     if (resized) {
         struct winsize ws;
@@ -1788,8 +1795,7 @@ static void draw(void) {
         if (pop.pick >= pop.top + pop.rows) pop.top = pop.pick - pop.rows + 1;
         if (pop.top + pop.rows > pop.n) pop.top = pop.n - pop.rows;
     }
-    if (bar && (all || menu != pmenu)) { draw_bar(); flush_row(0); }
-    pmenu = menu;
+    if (bar) { draw_bar(); flush_row(0); }
     u32 drop = menu < 0 ? 0 : entries(menu) + 2;
     for (u32 l = top, r = 0; r < R; l++) {
         int stay = same && (l < d0 || l > d1) && l != cl && l != pcl && l != mate && l != pmate;

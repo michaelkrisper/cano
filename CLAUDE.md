@@ -38,6 +38,7 @@ python3 tests/e2e.py ./cano typing     # single test; SEED=N repeats a fuzz run
   Check changes against real code; clang's `-ast-dump=json` tells the truth for C.
 - The menu: `menus[]`, `choose()` runs it and returns the key of the entry. `bar` is 1 while its row is on the
   screen (from 10x40 on, not in `go_to()`); rows of the text begin below it, `flush_row()` counts from the top.
+  `put_keys()` writes the keys beside the titles, or into the status line if they do not fit there (`keysup`).
 - Colours: set `ground` (a grey behind the text, 0: none), then `style()` or `set_attr()`; `ink()` for the accents,
   `grey()` for all greys, so that bright themes work. Frames: `box_edge()`, `box_begin()`, `box_end()`.
 - The map: `draw_map()` keeps the cells of 4 lines each in `cells` and sends its rows apart from

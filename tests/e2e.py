@@ -52,6 +52,7 @@ class Term:
     def text(s): return [re.sub('[ \u2800-\u28ff]+$', '', ''.join(c for c in r if c is not None)) for r in s.scr]      # without the map
     def map(s): return [''.join(r[-10:]) for r in s.scr[:-1]], [i for i, a in enumerate(s.att[:-1]) if 'b' in a[-1]]    # and the rows that are marked in it
     def status(s): return s.text()[-1]
+    def top(s): return ''.join(c or '' for c in s.all[0][0])     # the first row, the menu if there is one
     def pump(s, t=.05):
         got = False
         while s.alive and select.select([s.fd], [], [], t)[0]:
@@ -327,9 +328,9 @@ def links():
     put('', log); t = Term([a], rows=10, cols=160, env={'PATH': os.path.join(D, 'bin') + ':/usr/bin:/bin'})
     at = lambda s: t.text()[0].index(s) + 1
     click = lambda x, b=16: t.keys(f'\x1b[<{b};{x};1M', f'\x1b[<{b};{x};1m')
-    assert '^O Open' in t.status(), t.status(); t.keys(ctrl('o')); eq(opened(), ['https://a.b/?q=1&r=2'])
+    assert '^O Open' in t.top(), t.top(); t.keys(ctrl('o')); eq(opened(), ['https://a.b/?q=1&r=2'])
     click(at('https') + 3); eq(opened(), ['https://a.b/?q=1&r=2']); click(at('[i]') + 1); eq(opened(), [os.path.join(D, 'p.png')])
-    click(at('https') + 3, 0); click(at(' end') + 2); eq(opened(), []); assert '^O' not in t.status(), t.status()
+    click(at('https') + 3, 0); click(at(' end') + 2); eq(opened(), []); assert '^O' not in t.top(), t.top()
     click(at('[n]')); assert 'No such file' in t.status(), t.status(); click(at('[j]')); assert 'Not opened' in t.status(), t.status()
     t.keys(CHOME, 'X'); click(at('[s]')); t.wait(lambda: 'b c.md' in t.status()); eq(t.text()[0].split(), ['43', '#', 'Two']); assert t.shown
     t.keys(CHOME, DOWN, ctrl('o')); t.wait(lambda: 'a.md ' in t.status()); assert t.text()[0].startswith('  1 [w]'), t.text()[0]     # as on disk
@@ -402,7 +403,7 @@ static int twice(int n, struct q *r) {
     line = lambda n: t.keys(CHOME, DOWN * (n - 1), HOME)
     def at(word, k=O):         # goes to the definition of the first one in the line of the cursor
         s = t.text()[t.y]; t.keys(RIGHT * (s.index(word) - t.x), k); return t.y + 1, t.x - 4
-    t = Term(['a.c'], cwd=d, rows=20, cols=130); assert '^O Definition' in t.status(), t.status()
+    t = Term(['a.c'], cwd=d, rows=20, cols=130); assert '^O' in t.top(), t.top()
     line(12); eq(at('k'), (10, 8)); assert 'Esc leads back' in t.status(), t.status(); t.keys(ESC); eq((t.y, t.x), (11, 15))
     line(12); eq(at('r->'), (9, 34)); t.keys(ESC); line(12); eq(at('y +'), (3, 15)); t.keys(ESC); line(11); eq(at('n;'), (9, 21)); t.keys(ESC); line(7); eq(at('k'), (6, 15))
     line(10); eq(at('count', F12), (5, 11)); line(10); eq(at('BLUE'), (4, 12)); t.keys(O); t.searched(); eq(t.hits()[:2], ('Usages', 'BLUE')); t.keys(ESC)
@@ -417,7 +418,7 @@ static int twice(int n, struct q *r) {
     t = Term(['m.py'], cwd=d, rows=20, cols=130)
     for w, p in ('val', (5, 8)), ('LIMIT', (2, 0)), ('there', (3, 14)): line(8); eq(at(w), p); t.keys(ESC)
     line(8); at('both'); t.wait(lambda: 'x.py' in t.status()); assert 'Line 2/' in t.status(), t.status(); t.keys(ESC); t.wait(lambda: 'm.py' in t.status()); t.keys(ESC); eq(t.code(), 0)
-    t = Term(['t.txt'], cwd=d, cols=130); assert '^O' not in t.status(), t.status(); t.keys(O); assert 'No link here' in t.status(), t.status(); t.keys(QUIT); eq(t.code(), 0)
+    t = Term(['t.txt'], cwd=d, cols=130); assert '^O' not in t.top(), t.top(); t.keys(O); assert 'No link here' in t.status(), t.status(); t.keys(QUIT); eq(t.code(), 0)
 @test
 def usages():
     d = os.path.join(D, 'use'); os.makedirs(d + '/sub'); U, F12 = ctrl('u'), '\x1b[24;2~'
@@ -428,7 +429,7 @@ def usages():
     def uses(line, word, k=U):      # the lines in the list for the first one of these in that line
         t.keys(CHOME, DOWN * (line - 1), HOME); t.keys(RIGHT * (t.text()[t.y].index(word) - t.x), k); t.searched(); a, q, h = t.hits(); eq(a, 'Usages')
         return [int(x.split(':')[-1]) if x.split('  ')[-1].startswith(name + ':') else x.split('  ')[-1] for x in h]
-    name = 'a.c'; t = Term(['a.c'], cwd=d, rows=40, cols=130); assert '^U' in t.status(), t.status()
+    name = 'a.c'; t = Term(['a.c'], cwd=d, rows=40, cols=130); assert '^U' in t.top(), t.top()
     for l, w, want in (1, 'total', [1, 5, 12]), (5, 'n;', [4, 5]), (8, 'n ', [8, 11, 14]), (11, 'n ', [8, 11, 14]), (13, 'size', [2, 13, 'sub/b.c:6']), (14, 'size', [3, 13, 14, 'sub/b.c:6']), (3, 'size', [3, 13, 14, 'sub/b.c:6']), (15, 'total', [15]), (16, 'shared', ['sub/b.c:1', 16, 'sub/b.c:6']):
         eq(uses(l, w), want, f'{l} {w}'); t.keys(ESC)
     eq(uses(1, 'total', F12), [1, 5, 12]); t.keys(DOWN, '\r'); eq((t.y, t.x), (4, 8)); assert 'Esc leads back' in t.status(), t.status(); t.keys(ESC); eq((t.y, t.x), (0, 15)); t.keys(ESC); eq(t.code(), 0)
@@ -439,7 +440,7 @@ def usages():
 @test
 def menu():
     put('one two\nthree\n' + 'x\n' * 30); F10, m = '\x1b[21~', lambda b, x, y, u='M': f'\x1b[<{b};{x};{y}{u}'      # y = 0: the titles
-    top = lambda: ''.join(c or '' for c in t.all[0][0]).split()
+    top = lambda: t.top().split(' ^')[0].split()       # without the keys
     opened = lambda: t.boxed()
     t = Term([F], cols=80); eq(top(), ['File', 'Edit', 'Search', 'View']); eq(opened(), []); eq((t.text()[0], t.y), ('  1 one two', 0))
     t.keys(F10); eq(opened(), ['> Save ^S', 'Quit ^Q']); assert not t.shown; t.keys(DOWN); eq(opened(), ['Save ^S', '> Quit ^Q']); t.keys(DOWN); eq(opened(), ['> Save ^S', 'Quit ^Q']); t.keys(UP); eq(opened()[1], '> Quit ^Q')
@@ -477,7 +478,7 @@ def completion():
     put('import mod\nclass Pen:\n    ink = 3\n    def __init__(self):\n        self.color = 1\n    def draw(self, x):\n        pass\npen = Pen()\n', d + '/a.py'); put('def helper(): pass\nLIMIT = 3\n', d + '/mod.py')
     def lists(*want): t.wait(lambda: t.boxed() == list(want)); eq(t.boxed(), list(want))
     row = lambda: t.text()[t.y][4:].strip()
-    t = Term(['+6', 'a.c'], cwd=d, rows=20, cols=130); assert '^␣' in t.status(), t.status()
+    t = Term(['+6', 'a.c'], cwd=d, rows=20, cols=130); assert '^␣' in t.top(), t.top()
     t.keys(END, 'one.'); lists('>xpos', 'ypos', 'next'); t.keys(DOWN); lists('xpos', '>ypos', 'next'); t.keys(UP, UP); lists('xpos', 'ypos', '>next'); t.keys('\t'); lists(); eq(row(), 'one.next')
     t.keys('->'); lists('>width', 'name'); t.keys('n'); lists('>name'); t.keys(BS); lists('>width', 'name'); t.keys(ESC); lists(); eq(row(), 'one.next->')        # from another file
     t.keys('wid', '\r'); eq(row(), ''); t.keys('two->', 'y'); lists('>ypos'); t.keys('\r', ' = 1;'); eq(row(), 'two->ypos = 1;')      # a name that was typed without the list
@@ -490,14 +491,14 @@ def completion():
     t = Term(['a.py'], cwd=d, rows=20, cols=130); t.keys(CEND, 'pen.'); lists('>ink', 'color', 'draw'); t.keys('dr\t', '\r', 'Pen.', 'i', '\t'); eq(row(), 'Pen.ink'); t.keys('\r', 'mod.'); lists('>helper', 'LIMIT')
     t.keys(ESC, CHOME, DOWN * 6, END, '\r', 'self.', 'c'); lists('>color'); t.keys(ESC, QUIT, 'n'); eq(t.code(), 0)
     for f in 'a.md', 'a.txt', 'a.json':
-        put('word wording\n', d + '/' + f); t = Term([f], cwd=d, cols=130); assert '^␣' not in t.status(), t.status(); t.keys('wo', S); lists(); t.keys(BS, 'x.'); lists(); t.keys(QUIT, 'n'); eq(t.code(), 0)
+        put('word wording\n', d + '/' + f); t = Term([f], cwd=d, cols=130); assert '^␣' not in t.top(), t.top(); t.keys('wo', S); lists(); t.keys(BS, 'x.'); lists(); t.keys(QUIT, 'n'); eq(t.code(), 0)
 @test
 def kitty_keys(f=None):         # the tests of the keys once more, then what is new
     global KITTY
     KITTY = True
     try:
         if f: f(); return
-        put('x\n'); t = Term([F], cwd=D, cols=140); t.wait(lambda: '⇧⇧ Go to' in t.status()); assert '⇧⇧ Go to' in t.status(), t.status()
+        put('x\n'); t = Term([F], cwd=D, cols=140); t.wait(lambda: '⇧⇧ Go to' in t.top()); assert '⇧⇧ Go to' in t.top(), t.top()
         down, up = '\x1b[57441;2u', '\x1b[57441;1:3u'
         t.send(down + up); t.pump(.7); t.send(down + up); t.pump(.1); assert '─ Go to' not in t.text()[0]      # too slow
         t.pump(.6); t.send(down + kitty(b'A').decode() + up + down + up); t.pump(.1); assert '─ Go to' not in t.text()[0]
@@ -553,9 +554,14 @@ def minimap():
 def shortcuts():
     put('a\n')
     for cols in 60, 80, 100, 160:
-        t = Term([F], cols=cols); s = t.status(); eq([k for k in 'SQFPZYXCVW' if '^' + k not in s], [], s); assert '^S Save' in s or cols < 80, s
-        t.keys('\r'); assert '^S' in t.status() and t.status().endswith(' Line 2/3'), t.status(); t.keys(QUIT, 'n'); eq(t.code(), 0)
+        t = Term([F], cols=cols); s = t.top(); eq([k for k in 'SQFPZYXCVW' if '^' + k not in s], [], s); assert '^S Save' in s or cols < 80, s
+        t.keys('\r'); eq(t.top(), s); assert '^' not in t.status() and t.status().endswith(' Line 2/3'), t.status(); t.keys(QUIT, 'n'); eq(t.code(), 0)
     eq([k for k in ('Quit', 'Find', 'Go to', 'Undo', 'Redo', 'Cut', 'Copy', 'Paste', 'Wrap') if k not in s], [], s)
+    put('int a;\n', F + '.c'); t = Term([F + '.c'], cols=80); eq([k for k in 'SQFPZYXCVWOU␣' if '^' + k not in t.top()], [], t.top()); assert '^' not in t.status(), t.status()
+    for rows, cols in (22, 60), (6, 80):        # no room beside the menu or no menu
+        t.resize(rows, cols); assert '^' not in t.top() and all('^' + k in t.status() for k in 'SQFPZYXCVW'), (t.top(), t.status())
+    t.resize(22, 80); assert '^S' in t.top() and '^' not in t.status(), (t.top(), t.status())
+    t.resize(22, 160); assert t.top().rstrip().endswith('^O Definition ^U Usages ^␣ Complete'), t.top(); t.keys(QUIT); eq(t.code(), 0)
 @test
 def rescue():
     put('a\n'); t = Term([F]); t.keys('gerettet '); os.kill(t.pid, signal.SIGHUP); t.code()
