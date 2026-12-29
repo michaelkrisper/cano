@@ -61,13 +61,14 @@ cano +120 file      # or file:120
 | F10, Alt+letter, click | the menu: arrows, Enter or the underlined letter choose, Esc closes it |
 
 - The menu offers what fits the file: "Code" is there in code only, "Follow link" in Markdown only. Windows
-  below 10 rows or 40 columns go without it.
+  below 10 rows or 40 columns go without it. The most important keys are beside it, or in the status line
+  if there is no room.
 - The colours are those of the terminal. cano asks it for its background and takes greys that fit, so dark
   and bright themes both work.
 - Highlights C/C++, Rust, Python, JavaScript/TypeScript, Java, Kotlin, C#, Swift, Go, shell,
   Lua, SQL, HTML/XML, CSS, JSON, YAML, TOML/INI, Markdown, Makefiles, diffs and commit messages.
 - Pressing Shift twice needs a terminal with the kitty keyboard protocol (foot, kitty, Ghostty,
-  Alacritty, WezTerm...), others do not report Shift. ^P works everywhere; the status line shows
+  Alacritty, WezTerm...), others do not report Shift. ^P works everywhere; the row of the menu shows
   the right one.
 - The search filters while you type: `drwln` finds `draw_line`, `screen width` finds lines with "width" in
   `screen.c`. Below the hits is the place of the selected one. Enter or a second click opens it
