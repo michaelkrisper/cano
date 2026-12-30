@@ -35,6 +35,51 @@ chmod +x ~/.local/bin/cano
 
 Or from source: `make && make install` (to `~/.local/bin`, change it with `PREFIX=`).
 
+### With daily updates
+
+Installs cano and a systemd user timer that fetches the latest release once a day. Works without root on
+Debian and other distributions with systemd, needs curl:
+
+```sh
+mkdir -p ~/.local/bin ~/.config/systemd/user
+cat > ~/.local/bin/cano-update <<'EOF'
+#!/bin/sh
+set -eu
+f=cano-$(uname -m)-linux
+u=https://github.com/michaelkrisper/cano/releases/latest/download
+d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+cd "$d"
+curl -fsSL --retry 3 -O "$u/$f" -O "$u/$f.sha256"
+sha256sum -c --quiet "$f.sha256"
+cmp -s "$f" ~/.local/bin/cano || install -m755 "$f" ~/.local/bin/cano
+EOF
+chmod +x ~/.local/bin/cano-update
+
+cat > ~/.config/systemd/user/cano-update.service <<'EOF'
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/cano-update
+EOF
+cat > ~/.config/systemd/user/cano-update.timer <<'EOF'
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=10m
+[Install]
+WantedBy=timers.target
+EOF
+
+~/.local/bin/cano-update
+systemctl --user daemon-reload
+systemctl --user enable --now cano-update.timer
+```
+
+- `cano` is not found: log in again, Debian adds `~/.local/bin` to the `PATH` only at login.
+- Without systemd (some WSL setups) leave out the two units and `systemctl`, and add this line with `crontab -e`:
+  `0 12 * * * $HOME/.local/bin/cano-update`
+- To remove it: `systemctl --user disable --now cano-update.timer`, then delete `~/.local/bin/cano-update` and
+  `~/.config/systemd/user/cano-update.*`.
+
 ## Use
 
 ```sh
